@@ -50,6 +50,7 @@
 #include <iostream>
 #include <iomanip>
 #include <cstring>
+#include "../robot_parameters.hpp"
 
 // Forward declaration – MotionSequence is defined in motion_data_reader.hpp.
 struct MotionSequence;
@@ -113,7 +114,7 @@ public:
     void Reset() {
         streamed_motion_ = std::make_shared<MotionSequence>();
         streamed_motion_->name = "streamed";
-        streamed_motion_->ReserveCapacity(15000, 29, 1, 1, 0, 0);
+        streamed_motion_->ReserveCapacity(15000, G1_NUM_MOTOR, 1, 1, 0, 0);
         stream_window_start_ = 0;
     }
     

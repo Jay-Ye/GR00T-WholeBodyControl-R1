@@ -39,6 +39,12 @@ Usage:
     python scripts/motion/convert_soma_csv_to_motion_lib.py \
         --input /path/to/bones_SEED/g1/csv \
         --output data/bones_seed_all.pkl --fps 50
+
+    # Another robot: SOMA retargeter batch CSVs for the R1, joint layout taken from its MJCF
+    python gear_sonic/data_process/convert_soma_csv_to_motion_lib.py \
+        --input data/r1_motions/soma_csv --output data/r1_motions/robot \
+        --mjcf gear_sonic/data/assets/robot_description/mjcf/r1.xml \
+        --fps 30 --fps_source 120 --individual
 """
 
 import argparse
@@ -161,6 +167,46 @@ BONES_CSV_JOINT_NAMES = [
     "right_wrist_yaw_joint_dof",
 ]
 
+# Set by --mjcf: joint names in MJCF (MuJoCo) order. When present, CSV joint columns are
+# matched by name instead of assuming the G1 29-DOF layout above.
+MJCF_JOINT_NAMES = None
+
+
+def load_robot_from_mjcf(mjcf_path: str) -> None:
+    """Replace the hardcoded G1 DOF layout with the one from an MJCF file (e.g. r1.xml).
+
+    Reads the actuated joints in worldbody order (skipping the free root joint) and their
+    axes, which is exactly what the motion library's Humanoid_Batch does at load time.
+    """
+    import xml.etree.ElementTree as ET
+
+    global NUM_DOF, NUM_BODIES, DOF_AXIS, MJCF_JOINT_NAMES
+    worldbody = ET.parse(mjcf_path).getroot().find("worldbody")
+    joints = [j for j in worldbody.iter("joint") if j.get("type") != "free"]
+    MJCF_JOINT_NAMES = [j.get("name") for j in joints]
+    NUM_DOF = len(joints)
+    NUM_BODIES = len(list(worldbody.iter("body")))
+    assert NUM_BODIES == NUM_DOF + 1, "expected one actuated joint per non-root body"
+    DOF_AXIS = np.array(
+        [[float(v) for v in j.get("axis", "0 0 1").split()] for j in joints], dtype=np.float32
+    )
+
+
+def _select_joint_columns(columns) -> list:
+    """Pick and order the joint columns of a CSV.
+
+    Bones-SEED G1 CSVs name them ``<joint>_dof`` in MuJoCo order; SOMA retargeter CSVs use
+    the plain joint names. With --mjcf, columns are matched by name and reordered to MJCF
+    order; otherwise the ``_dof`` columns are taken in file order (original G1 behaviour).
+    """
+    if MJCF_JOINT_NAMES is None:
+        return [c for c in columns if c.endswith("_dof")]
+    by_name = {c[: -len("_dof")] if c.endswith("_dof") else c: c for c in columns}
+    missing = [j for j in MJCF_JOINT_NAMES if j not in by_name]
+    if missing:
+        raise ValueError(f"CSV is missing joint columns {missing}")
+    return [by_name[j] for j in MJCF_JOINT_NAMES]
+
 
 def load_bones_csv(csv_path: str) -> dict:
     """Load a single Bones-SEED flat CSV motion file.
@@ -202,9 +248,9 @@ def load_bones_csv(csv_path: str) -> dict:
     # Convert xyzw → wxyz for body_quat_w format
     root_quat_wxyz = root_quat_xyzw[:, [3, 0, 1, 2]]
 
-    # Joint DOFs: degrees → radians, already in MuJoCo/MJCF actuator order
-    joint_cols = [c for c in data.columns if c.endswith("_dof")]
-    joint_pos_mj = np.deg2rad(data[joint_cols].values).astype(np.float32)  # (T, 29)
+    # Joint DOFs: degrees → radians, in MuJoCo/MJCF actuator order
+    joint_cols = _select_joint_columns(data.columns)
+    joint_pos_mj = np.deg2rad(data[joint_cols].values).astype(np.float32)  # (T, num_dof)
 
     # Create dummy body_pos_w and body_quat_w (only root body populated, rest zeros)
     # The converter only uses body_pos_w[:,0] for root_trans and body_quat_w[:,0] for root_rot
@@ -263,6 +309,13 @@ def convert_sequence(seq_data: dict, fps: int, humanoid_fk=None) -> dict:  # noq
     body_pos_w = seq_data["body_pos_w"]  # (T, 14, 3)
     body_quat_w = seq_data["body_quat_w"]  # (T, 14, 4) wxyz
     joint_order = seq_data.get("joint_order", "il")  # "il" or "mj"
+
+    if MJCF_JOINT_NAMES is not None and joint_order != "mj":
+        raise ValueError("--mjcf supports named flat SOMA CSVs; IsaacLab-order inputs require a robot-specific mapping")
+    if joint_pos.ndim != 2 or joint_pos.shape[1] != NUM_DOF or len(joint_pos) < 2:
+        raise ValueError(f"Expected at least two frames with {NUM_DOF} joints, got {joint_pos.shape}")
+    if not all(np.isfinite(value).all() for value in (joint_pos, body_pos_w, body_quat_w)):
+        raise ValueError("Motion contains non-finite values")
 
     T = joint_pos.shape[0]
 
@@ -375,9 +428,12 @@ def process_session_csvs(args_tuple):
             entry = convert_sequence(seq, fps_for_convert)
             if fps_source and fps_source != fps:
                 entry = downsample_sequence(entry, fps_source, fps)
-            joblib.dump({name: entry}, out_path, compress=True)
+            temporary = out_path + ".partial"
+            joblib.dump({name: entry}, temporary, compress=True)
+            os.replace(temporary, out_path)
             converted += 1
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            print(f"ERROR converting {os.path.join(session_dir, csv_f)}: {error}", file=sys.stderr)
             failed += 1
     return session_name, converted, failed, len(csv_files)
 
@@ -414,9 +470,25 @@ def main():
         default=8,
         help="Number of parallel workers for --individual mode",
     )
+    parser.add_argument(
+        "--mjcf",
+        default=None,
+        help="Robot MJCF (e.g. gear_sonic/data/assets/robot_description/mjcf/r1.xml). "
+        "Takes joint order and axes from it and matches CSV columns by joint name; "
+        "defaults to the hardcoded G1 29-DOF layout.",
+    )
     args = parser.parse_args()
 
-    print(f"G1 {NUM_DOF} DOFs, {NUM_BODIES} bodies (hardcoded axes)")
+    if args.fps <= 0 or (args.fps_source is not None and args.fps_source <= 0):
+        parser.error("Frame rates must be positive")
+    if args.fps_source and args.fps_source % args.fps:
+        parser.error("Stride downsampling requires fps_source to be an integer multiple of fps")
+
+    if args.mjcf:
+        load_robot_from_mjcf(args.mjcf)
+        print(f"{os.path.basename(args.mjcf)}: {NUM_DOF} DOFs, {NUM_BODIES} bodies (axes from MJCF)")
+    else:
+        print(f"G1 {NUM_DOF} DOFs, {NUM_BODIES} bodies (hardcoded axes)")
 
     # Individual PKL mode: skip scanning, go straight to parallel per-session processing
     if args.individual:
@@ -432,7 +504,7 @@ def main():
         has_session_subdirs = (
             any(
                 any(f.endswith(".csv") for f in os.listdir(os.path.join(args.input, d)))
-                for d in subdirs[:3]
+                for d in subdirs
             )
             if subdirs
             else False
@@ -457,7 +529,9 @@ def main():
         total_converted = 0
         total_failed = 0
         total_csvs = 0
-        with multiprocessing.Pool(processes=args.num_workers) as pool:
+        # Spawned workers do not inherit the robot layout loaded in the parent.
+        worker_init = {"initializer": load_robot_from_mjcf, "initargs": (args.mjcf,)} if args.mjcf else {}
+        with multiprocessing.Pool(processes=args.num_workers, **worker_init) as pool:
             for session_name, converted, failed, n_csvs in pool.imap_unordered(
                 process_session_csvs, session_dirs
             ):
@@ -472,6 +546,8 @@ def main():
         print(
             f"\nDone: {total_converted} motions converted, {total_failed} failed, {total_csvs} total CSVs"
         )
+        if total_failed or not total_csvs:
+            sys.exit(1)
         return
 
     # Detect input mode (combined PKL output path)

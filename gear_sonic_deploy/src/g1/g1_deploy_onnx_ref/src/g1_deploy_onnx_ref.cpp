@@ -102,6 +102,7 @@
 
 // Robot parameters
 #include "../include/robot_parameters.hpp"
+#include "../include/head_control.hpp"
 #include "../include/policy_parameters.hpp"
 #include "../include/motor_gain_scaling.hpp"
 
@@ -202,8 +203,8 @@ class G1Deploy {
     std::array<double, 7> left_hand_joint_buffer_;
     std::array<double, 7> right_hand_joint_buffer_;
     bool has_upper_body_data_ = false;
-    std::array<double, 17> upper_body_joint_positions_buffer_;
-    std::array<double, 17> upper_body_joint_velocities_buffer_;
+    std::array<double, NUM_UPPER_BODY_JOINTS> upper_body_joint_positions_buffer_;
+    std::array<double, NUM_UPPER_BODY_JOINTS> upper_body_joint_velocities_buffer_;
     std::vector<double> token_state_data_;  // Token buffer (size from config)
     
     // =========================================================================
@@ -238,7 +239,7 @@ class G1Deploy {
     // States: IDLE (do nothing), ADAPTING (toward robot state), RECOVERING (toward planner target).
     // Each state has a trigger threshold (enter) and stop threshold (exit).
     enum class IdleReadaptState { IDLE, ADAPTING, RECOVERING };
-    std::array<double, 29> idle_readapt_original_targets_{};
+    std::array<double, G1_NUM_MOTOR> idle_readapt_original_targets_{};
     bool idle_readapt_stored_ = false;
     IdleReadaptState idle_readapt_state_ = IdleReadaptState::IDLE;
     static constexpr double kAdaptTrigger  = 0.10;   // rad: start adapting
@@ -298,7 +299,10 @@ class G1Deploy {
     static constexpr std::chrono::milliseconds LOW_STATE_LATE_THRESHOLD{50};
     static constexpr std::chrono::milliseconds LOW_STATE_ABSENT_THRESHOLD{500};
     ProgramState program_state_;
+    std::array<double, G1_NUM_MOTOR> init_angles_ = default_angles;
+    std::array<double, 2> head_neutral_;
     MotorGainScaleConfig motor_gain_scales_;
+    bool kinematic_replay_ = false;  ///< --kinematic-replay: track the reference joints directly (no policy inference).
     std::array<double, G1_NUM_MOTOR> last_action;
     std::array<double, 7> last_left_hand_action;
     std::array<double, 7> last_right_hand_action;
@@ -773,7 +777,7 @@ class G1Deploy {
 
         // If body part indexes are empty, gather all joints
         if (joint_indexes.empty()) {
-          size_t frame_offset = offset + frame_idx * 29;  // 29 joints per frame
+          size_t frame_offset = offset + frame_idx * G1_NUM_MOTOR;  // joints per frame
           std::copy(
             motion_joint_pos,
             motion_joint_pos + num_joints,
@@ -782,11 +786,11 @@ class G1Deploy {
           
           // If upper body control is enabled, use upper body joint positions in buffer to replace the motion_joint_pos
           if (has_upper_body_data_) {
-            std::array<double, 29> current_motion_joint_pos;
-            for (size_t i = 0; i < 29; i++) {
+            std::array<double, G1_NUM_MOTOR> current_motion_joint_pos;
+            for (size_t i = 0; i < G1_NUM_MOTOR; i++) {
               current_motion_joint_pos[i] = motion_joint_pos[i];
             }
-            for (size_t i = 0; i < 17; i++) {
+            for (size_t i = 0; i < NUM_UPPER_BODY_JOINTS; i++) {
               current_motion_joint_pos[upper_body_joint_isaaclab_order_in_isaaclab_index[i]] = upper_body_joint_positions_buffer_[i];
             }
             std::copy(
@@ -850,7 +854,7 @@ class G1Deploy {
 
         // If body part indexes are empty, gather all joints
         if (joint_indexes.empty()) {
-          size_t frame_offset = offset + frame_idx * 29;  // 29 joints per frame
+          size_t frame_offset = offset + frame_idx * G1_NUM_MOTOR;  // joints per frame
           if (operator_state.play) {
             std::copy(
               motion_joint_vel,
@@ -859,11 +863,11 @@ class G1Deploy {
             );
             // If upper body control is enabled, use upper body joint velocities in buffer to replace the motion_joint_vel
             if (has_upper_body_data_) {
-              std::array<double, 29> current_motion_joint_vel;
-              for (size_t i = 0; i < 29; i++) {
+              std::array<double, G1_NUM_MOTOR> current_motion_joint_vel;
+              for (size_t i = 0; i < G1_NUM_MOTOR; i++) {
                 current_motion_joint_vel[i] = motion_joint_vel[i];
               }
-              for (size_t i = 0; i < 17; i++) {
+              for (size_t i = 0; i < NUM_UPPER_BODY_JOINTS; i++) {
                 current_motion_joint_vel[upper_body_joint_isaaclab_order_in_isaaclab_index[i]] = upper_body_joint_velocities_buffer_[i];
               }
               std::copy(
@@ -1708,6 +1712,8 @@ class G1Deploy {
     std::vector<ObservationRegistry> GetObservationRegistry() {
       // Use token dimension from encoder config (defaults to 64 if not configured)
       size_t token_dim = (encoder_config_.dimension > 0) ? encoder_config_.dimension : 64;
+      // Joint-dependent dimensions follow the robot profile (29 joints on the G1, 26 on the R1).
+      constexpr size_t kJ = G1_NUM_MOTOR, kLB = NUM_LOWER_BODY_JOINTS, kW = NUM_WRIST_JOINTS;
       return {{"token_state", token_dim, [this](std::vector<double>& buf, size_t offset) { return GatherTokenState(buf, offset); }},
               {"encoder_mode", 3, [this](std::vector<double>& buf, size_t offset) { return GatherEncoderMode(buf, offset, 2); }},
               {"encoder_mode_4", 4, [this](std::vector<double>& buf, size_t offset) { return GatherEncoderMode(buf, offset, 3); }},
@@ -1719,16 +1725,16 @@ class G1Deploy {
               // encoder-index scalar consumed by the ONNX wrapper this yields the
               // 1751-dim encoder input that sonic_release-derived models expect.
               {"encoder_index", 4, [this](std::vector<double>& buf, size_t offset) { return GatherEncoderMode(buf, offset, 3); }},
-              {"command_multi_future_nonflat", 580, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5) && GatherMotionJointVelocitiesMultiFrame(buf, offset + 290, 10, 5); }},
+              {"command_multi_future_nonflat", kJ * 20, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5) && GatherMotionJointVelocitiesMultiFrame(buf, offset + 290, 10, 5); }},
               {"motion_anchor_ori_b_mf_nonflat", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 10, 5); }},
-              {"command_multi_future_lower_body", 240, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index) && GatherMotionJointVelocitiesMultiFrame(buf, offset + 120, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index); }},
+              {"command_multi_future_lower_body", kLB * 20, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index) && GatherMotionJointVelocitiesMultiFrame(buf, offset + 120, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index); }},
               {"motion_anchor_ori_b", 6, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 1, 1); }},
               {"smpl_joints_multi_future_local_nonflat", 720, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 10, 1); }},
               {"smpl_root_ori_b_multi_future", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 10, 1); }},
-              {"joint_pos_multi_future_wrist_for_smpl", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
+              {"joint_pos_multi_future_wrist_for_smpl", kW * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
               // --- end sonic_release aliases --------------------------------------
-              {"motion_joint_positions", 29, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 1, 1); }},
-              {"motion_joint_velocities", 29, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 1, 1); }},
+              {"motion_joint_positions", kJ, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 1, 1); }},
+              {"motion_joint_velocities", kJ, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 1, 1); }},
               {"motion_anchor_orientation", 6, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 1, 1); }},
               {"motion_root_z_position", 1, [this](std::vector<double>& buf, size_t offset) { return GatherMotionRootZPositionMultiFrame(buf, offset, 1, 1); }},
               {"motion_root_z_position_10frame_step5", 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionRootZPositionMultiFrame(buf, offset, 10, 5); }},
@@ -1746,22 +1752,22 @@ class G1Deploy {
               {"motion_anchor_orientation_refheading", 6, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 1, 1, 2); }},
               {"motion_anchor_orientation_refheading_10frame_step5", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 10, 5, 2); }},
               {"motion_anchor_orientation_refheading_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionAnchorOrientationMutiFrame(buf, offset, 10, 1, 2); }},
-              {"motion_joint_positions_10frame_step5", 290, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5); }},
-              {"motion_joint_velocities_10frame_step5", 290, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 5); }},
-              {"motion_joint_positions_10frame_step1", 290, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1); }},
-              {"motion_joint_velocities_10frame_step1", 290, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1); }},
-              {"motion_joint_positions_3frame_step1", 87, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 3, 1); }},
-              {"motion_joint_velocities_3frame_step1", 87, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 3, 1); }},
-              {"motion_joint_positions_lowerbody_10frame_step5", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index); }},
-              {"motion_joint_velocities_lowerbody_10frame_step5", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index); }},
-              {"motion_joint_positions_lowerbody_10frame_step1", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, lower_body_joint_mujoco_order_in_isaaclab_index); }},
-              {"motion_joint_velocities_lowerbody_10frame_step1", 120, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1, lower_body_joint_mujoco_order_in_isaaclab_index); }},
-              {"motion_joint_positions_wrists_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
-              {"motion_joint_positions_wrists_2frame_step1", 12, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 2, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
-              {"motion_joint_positions_wrists_4frame_step1", 24, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 4, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},  // low-latency SONIC (smpl 4-frame)
-              {"motion_joint_velocities_wrists_10frame_step1", 60, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
-              {"motion_joint_positions_5frame_step5", 145, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 5, 5); }},
-              {"motion_joint_velocities_5frame_step5", 145, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 5, 5); }},
+              {"motion_joint_positions_10frame_step5", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5); }},
+              {"motion_joint_velocities_10frame_step5", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 5); }},
+              {"motion_joint_positions_10frame_step1", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1); }},
+              {"motion_joint_velocities_10frame_step1", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1); }},
+              {"motion_joint_positions_3frame_step1", kJ * 3, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 3, 1); }},
+              {"motion_joint_velocities_3frame_step1", kJ * 3, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 3, 1); }},
+              {"motion_joint_positions_lowerbody_10frame_step5", kLB * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index); }},
+              {"motion_joint_velocities_lowerbody_10frame_step5", kLB * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 5, lower_body_joint_mujoco_order_in_isaaclab_index); }},
+              {"motion_joint_positions_lowerbody_10frame_step1", kLB * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, lower_body_joint_mujoco_order_in_isaaclab_index); }},
+              {"motion_joint_velocities_lowerbody_10frame_step1", kLB * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1, lower_body_joint_mujoco_order_in_isaaclab_index); }},
+              {"motion_joint_positions_wrists_10frame_step1", kW * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
+              {"motion_joint_positions_wrists_2frame_step1", kW * 2, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 2, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
+              {"motion_joint_positions_wrists_4frame_step1", kW * 4, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 4, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},  // low-latency SONIC (smpl 4-frame)
+              {"motion_joint_velocities_wrists_10frame_step1", kW * 10, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 10, 1, wrist_joint_isaaclab_order_in_isaaclab_index); }},
+              {"motion_joint_positions_5frame_step5", kJ * 5, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointPositionsMultiFrame(buf, offset, 5, 5); }},
+              {"motion_joint_velocities_5frame_step5", kJ * 5, [this](std::vector<double>& buf, size_t offset) { return GatherMotionJointVelocitiesMultiFrame(buf, offset, 5, 5); }},
               // SMPL data gathering (dimensions assume 24 joints, 21 poses - adjust based on actual data)
               {"smpl_joints", 72, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 1, 1); }},  // 24*3
               {"smpl_joints_5frame_step5", 360, [this](std::vector<double>& buf, size_t offset) { return GatherMotionSmplJointsMultiFrame(buf, offset, 5, 5); }},  // 24*3*5
@@ -1798,18 +1804,18 @@ class G1Deploy {
               {"vr_5point_local_orn_target", 20, [this](std::vector<double>& buf, size_t offset) { return GatherVR5PointOrientation(buf, offset); }},
               // History robot state gathering
               {"base_angular_velocity", 3, [this](std::vector<double>& buf, size_t offset) { return GatherHisBaseAngularVelocity(buf, offset, 1, 1); }},
-              {"body_joint_positions", 29, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointPositions(buf, offset, 1, 1); }},
-              {"body_joint_velocities", 29, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointVelocities(buf, offset, 1, 1); }},
-              {"last_actions", 29, [this](std::vector<double>& buf, size_t offset) { return GatherHisLastActions(buf, offset, 1, 1); }},
+              {"body_joint_positions", kJ, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointPositions(buf, offset, 1, 1); }},
+              {"body_joint_velocities", kJ, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointVelocities(buf, offset, 1, 1); }},
+              {"last_actions", kJ, [this](std::vector<double>& buf, size_t offset) { return GatherHisLastActions(buf, offset, 1, 1); }},
               {"gravity_dir", 3, [this](std::vector<double>& buf, size_t offset) { return GatherHisGravityDir(buf, offset, 1, 1); }},
-              {"his_body_joint_positions_4frame_step1", 116, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointPositions(buf, offset, 4, 1); }},
-              {"his_body_joint_velocities_4frame_step1", 116, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointVelocities(buf, offset, 4, 1); }},
-              {"his_last_actions_4frame_step1", 116, [this](std::vector<double>& buf, size_t offset) { return GatherHisLastActions(buf, offset, 4, 1); }},
+              {"his_body_joint_positions_4frame_step1", kJ * 4, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointPositions(buf, offset, 4, 1); }},
+              {"his_body_joint_velocities_4frame_step1", kJ * 4, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointVelocities(buf, offset, 4, 1); }},
+              {"his_last_actions_4frame_step1", kJ * 4, [this](std::vector<double>& buf, size_t offset) { return GatherHisLastActions(buf, offset, 4, 1); }},
               {"his_base_angular_velocity_4frame_step1", 12, [this](std::vector<double>& buf, size_t offset) { return GatherHisBaseAngularVelocity(buf, offset, 4, 1); }},
               {"his_gravity_dir_4frame_step1", 12, [this](std::vector<double>& buf, size_t offset) { return GatherHisGravityDir(buf, offset, 4, 1); }},
-              {"his_body_joint_positions_10frame_step1", 290, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointPositions(buf, offset, 10, 1); }},
-              {"his_body_joint_velocities_10frame_step1", 290, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointVelocities(buf, offset, 10, 1); }},
-              {"his_last_actions_10frame_step1", 290, [this](std::vector<double>& buf, size_t offset) { return GatherHisLastActions(buf, offset, 10, 1); }},
+              {"his_body_joint_positions_10frame_step1", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointPositions(buf, offset, 10, 1); }},
+              {"his_body_joint_velocities_10frame_step1", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherHisBodyJointVelocities(buf, offset, 10, 1); }},
+              {"his_last_actions_10frame_step1", kJ * 10, [this](std::vector<double>& buf, size_t offset) { return GatherHisLastActions(buf, offset, 10, 1); }},
               {"his_base_angular_velocity_10frame_step1", 30, [this](std::vector<double>& buf, size_t offset) { return GatherHisBaseAngularVelocity(buf, offset, 10, 1); }},
               {"his_gravity_dir_10frame_step1", 30, [this](std::vector<double>& buf, size_t offset) { return GatherHisGravityDir(buf, offset, 10, 1); }}};
     }
@@ -2180,7 +2186,9 @@ class G1Deploy {
       bool enable_motion_recording = false,
       std::array<double, 3> initial_compliance = {0.05, 0.05, 0.0},
       double initial_max_close_ratio = 1.0,
-      MotorGainScaleConfig motor_gain_scales = {})
+      MotorGainScaleConfig motor_gain_scales = {},
+      bool kinematic_replay = false,
+      std::array<double, 2> head_neutral = {})
       : time_(0.0),
         publish_dt_(0.002),
         control_dt_(0.02),
@@ -2203,6 +2211,17 @@ class G1Deploy {
         model_path(model_file_path),
         planner_path(planner_file_path) {
 
+      head_neutral_ = head_neutral;
+#if defined(DEPLOY_ROBOT_R1)
+      init_angles_[HeadPitch] = head_neutral[0];
+      init_angles_[HeadYaw] = head_neutral[1];
+#endif
+      kinematic_replay_ = kinematic_replay;
+      std::cout << "[INFO] Robot profile: " << ROBOT_NAME << " (" << G1_NUM_MOTOR << " motors)" << std::endl;
+      if (kinematic_replay_) {
+        std::cout << "[INFO] Kinematic replay: the reference joint positions are sent as PD targets; the policy is loaded but not used." << std::endl;
+      }
+
       const auto kp_scales = format_motor_gain_scales(motor_gain_scales_.kp);
       const auto kd_scales = format_motor_gain_scales(motor_gain_scales_.kd);
       if (!kp_scales.empty()) {
@@ -2218,7 +2237,7 @@ class G1Deploy {
       ChannelFactory::Instance()->Init(0, networkInterface);
 
       // Initialize Dex3 hands (ChannelFactory already initialized above)
-      dex3_hands_.initialize("");
+      if (kHasDex3Hands) dex3_hands_.initialize("");
 
       audio_thread_ = std::make_unique<AudioThread>();
 
@@ -2274,7 +2293,7 @@ class G1Deploy {
 
       // Initialize planner motion state as shared_ptr
       planner_motion_ = std::make_shared<MotionSequence>();
-      planner_motion_->ReserveCapacity(1500, 29, 1, 1, 0, 0);
+      planner_motion_->ReserveCapacity(1500, G1_NUM_MOTOR, 1, 1, 0, 0);
       planner_motion_->timesteps = 0;
       planner_motion_->name = "planner_motion";
       // try to shutdown motion control-related service
@@ -2664,7 +2683,7 @@ class G1Deploy {
       {
         std::array<uint32_t, G1_NUM_MOTOR> motorstates;
         for (int i = 0; i < G1_NUM_MOTOR; ++i) {
-          motorstates[i] = low_state.motor_state()[i].motorstate();
+          motorstates[i] = low_state.motor_state()[motor_idl_index[i]].motorstate();
         }
         error_monitor_.update(motorstates);
       }
@@ -2673,7 +2692,7 @@ class G1Deploy {
 
       // update mode machine
       if (mode_machine_ != low_state.mode_machine()) {
-        if (mode_machine_ == 0) std::cout << "G1 type: " << unsigned(low_state.mode_machine()) << std::endl;
+        if (mode_machine_ == 0) std::cout << ROBOT_NAME << " type: " << unsigned(low_state.mode_machine()) << std::endl;
         mode_machine_ = low_state.mode_machine();
       }
     }
@@ -2699,12 +2718,12 @@ class G1Deploy {
       const std::shared_ptr<const MotorCommand> mc = motor_command_buffer_.GetDataWithTime().data;
       if (mc) {
         for (size_t i = 0; i < G1_NUM_MOTOR; i++) {
-          dds_low_command.motor_cmd().at(i).mode() = 1; // 1:Enable, 0:Disable
-          dds_low_command.motor_cmd().at(i).tau() = mc->tau_ff.at(i);
-          dds_low_command.motor_cmd().at(i).q() = mc->q_target.at(i);
-          dds_low_command.motor_cmd().at(i).dq() = mc->dq_target.at(i);
-          dds_low_command.motor_cmd().at(i).kp() = mc->kp.at(i);
-          dds_low_command.motor_cmd().at(i).kd() = mc->kd.at(i);
+          dds_low_command.motor_cmd().at(motor_idl_index[i]).mode() = 1; // 1:Enable, 0:Disable
+          dds_low_command.motor_cmd().at(motor_idl_index[i]).tau() = mc->tau_ff.at(i);
+          dds_low_command.motor_cmd().at(motor_idl_index[i]).q() = mc->q_target.at(i);
+          dds_low_command.motor_cmd().at(motor_idl_index[i]).dq() = mc->dq_target.at(i);
+          dds_low_command.motor_cmd().at(motor_idl_index[i]).kp() = mc->kp.at(i);
+          dds_low_command.motor_cmd().at(motor_idl_index[i]).kd() = mc->kd.at(i);
         }
 
         dds_low_command.crc() = Crc32Core((uint32_t*)&dds_low_command, (sizeof(dds_low_command) >> 2) - 1);
@@ -2712,7 +2731,7 @@ class G1Deploy {
       }
 
       // Publish Dex3 hand commands at the same publish cadence
-      dex3_hands_.writeOnce();
+      if (kHasDex3Hands) dex3_hands_.writeOnce();
     }
 
     /// Gracefully stop all threads and send a damping-only command.
@@ -2768,7 +2787,7 @@ class G1Deploy {
       MotorCommand motor_command_tmp;
       for (int i = 0; i < G1_NUM_MOTOR; ++i) {
         motor_command_tmp.tau_ff.at(i) = 0.0;
-        motor_command_tmp.q_target.at(i) = static_cast<float>(default_angles[i]);
+        motor_command_tmp.q_target.at(i) = static_cast<float>(init_angles_[i]);
         motor_command_tmp.dq_target.at(i) = 0.0;
         motor_command_tmp.kp.at(i) = kps[i];
         motor_command_tmp.kd.at(i) = kds[i];
@@ -2777,18 +2796,28 @@ class G1Deploy {
       if (time_ < duration_) {
         for (int i = 0; i < G1_NUM_MOTOR; i++) {
           double ratio = std::clamp(time_ / duration_, 0.0, 1.0);
-          double current_pos = ls->motor_state()[i].q();
+          double current_pos = ls->motor_state()[motor_idl_index[i]].q();
           motor_command_tmp.q_target.at(i) =
-              static_cast<float>(current_pos * (1.0 - ratio) + default_angles[i] * ratio);
+              static_cast<float>(current_pos * (1.0 - ratio) + init_angles_[i] * ratio);
         }
-        dex3_hands_.close(true);
-        dex3_hands_.close(false);
+        if (kHasDex3Hands) {
+          dex3_hands_.close(true);
+          dex3_hands_.close(false);
+        }
       } else {
         program_state_ = ProgramState::WAIT_FOR_CONTROL;
-        dex3_hands_.open(true);
-        dex3_hands_.open(false);
+        if (kHasDex3Hands) {
+          dex3_hands_.open(true);
+          dex3_hands_.open(false);
+        }
         std::cout << "Init Done" << std::endl;
       }
+#if defined(DEPLOY_ROBOT_R1)
+      apply_motor_gain_scales(motor_gain_scales_, motor_command_tmp);
+      for (int motor : {HeadPitch, HeadYaw})
+        last_action[isaaclab_to_mujoco[motor]] =
+            (motor_command_tmp.q_target[motor] - default_angles[motor]) / g1_action_scale[motor];
+#endif
       motor_command_buffer_.SetData(motor_command_tmp);
       return true;
     }
@@ -2844,7 +2873,7 @@ class G1Deploy {
       auto imu_data = imu_torso_buffer_.GetDataWithTime();
       const std::shared_ptr<const LowState_> ls = low_state_data.data;
       const std::shared_ptr<const IMUState_> imu_torso = imu_data.data;
-      if (!ls || !imu_torso) {
+      if (!ls || (!imu_torso && kRequireTorsoImu)) {
         std::cout << "✗ Error: LowState or IMUState is not available in the middle of the control loop!" << std::endl;
         return false;
       }
@@ -2860,24 +2889,24 @@ class G1Deploy {
       std::array<double, G1_NUM_MOTOR> motor_torque = {0.0};
       for (int i = 0; i < G1_NUM_MOTOR; i++) {
         body_q[i] =
-            unitree_joint_state[mujoco_to_isaaclab[i]].q() - default_angles[mujoco_to_isaaclab[i]]; // URDF order
-        body_dq[i] = unitree_joint_state[mujoco_to_isaaclab[i]].dq(); // URDF order
+            unitree_joint_state[motor_idl_index[mujoco_to_isaaclab[i]]].q() - default_angles[mujoco_to_isaaclab[i]]; // URDF order
+        body_dq[i] = unitree_joint_state[motor_idl_index[mujoco_to_isaaclab[i]]].dq(); // URDF order
         if (body_dq[i] > 35 && !disable_crc_check_) {
           std::cout << "✗ Error: body_dq[" << i << "] = " << body_dq[i] << " > 35."
                     << std::endl;
           return false;
         }
         // Extract motor temperature (2 values per motor: winding, driver) in hardware order
-        motor_temperature[i * 2]     = static_cast<double>(unitree_joint_state[i].temperature()[0]);
-        motor_temperature[i * 2 + 1] = static_cast<double>(unitree_joint_state[i].temperature()[1]);
+        motor_temperature[i * 2]     = static_cast<double>(unitree_joint_state[motor_idl_index[i]].temperature()[0]);
+        motor_temperature[i * 2 + 1] = static_cast<double>(unitree_joint_state[motor_idl_index[i]].temperature()[1]);
         // Extract motor error code in hardware order
-        motor_error[i] = static_cast<double>(unitree_joint_state[i].motorstate());
+        motor_error[i] = static_cast<double>(unitree_joint_state[motor_idl_index[i]].motorstate());
         // Extract estimated torque in hardware order
-        motor_torque[i] = static_cast<double>(unitree_joint_state[i].tau_est());
+        motor_torque[i] = static_cast<double>(unitree_joint_state[motor_idl_index[i]].tau_est());
 
         // High temperature hysteresis check (enter >= 90, exit < 85)
-        int16_t max_temp = std::max(unitree_joint_state[i].temperature()[0],
-                                    unitree_joint_state[i].temperature()[1]);
+        int16_t max_temp = std::max(unitree_joint_state[motor_idl_index[i]].temperature()[0],
+                                    unitree_joint_state[motor_idl_index[i]].temperature()[1]);
         if (motor_high_temp_[i]) {
           if (max_temp < HIGH_TEMP_EXIT) { motor_high_temp_[i] = false; }
         } else {
@@ -2887,16 +2916,6 @@ class G1Deploy {
 
       // Build high temperature warning message for audio
       {
-        static const char* joint_names_hw[] = {
-          "Left Hip Pitch", "Left Hip Roll", "Left Hip Yaw", "Left Knee",
-          "Left Ankle Pitch", "Left Ankle Roll", "Right Hip Pitch", "Right Hip Roll",
-          "Right Hip Yaw", "Right Knee", "Right Ankle Pitch", "Right Ankle Roll",
-          "Waist Yaw", "Waist Roll", "Waist Pitch",
-          "Left Shoulder Pitch", "Left Shoulder Roll", "Left Shoulder Yaw", "Left Elbow",
-          "Left Wrist Roll", "Left Wrist Pitch", "Left Wrist Yaw",
-          "Right Shoulder Pitch", "Right Shoulder Roll", "Right Shoulder Yaw", "Right Elbow",
-          "Right Wrist Roll", "Right Wrist Pitch", "Right Wrist Yaw",
-        };
         bool any_high = false;
         std::string high_temp_msg = "Warning! High temperature at ";
         std::string high_temp_print_msg = "Warning! High temperature at ";
@@ -2904,11 +2923,11 @@ class G1Deploy {
         for (int i = 0; i < G1_NUM_MOTOR; ++i) {
           if (motor_high_temp_[i]) {
             any_high = true;
-            int16_t t = std::max(unitree_joint_state[i].temperature()[0],
-                                 unitree_joint_state[i].temperature()[1]);
+            int16_t t = std::max(unitree_joint_state[motor_idl_index[i]].temperature()[0],
+                                 unitree_joint_state[motor_idl_index[i]].temperature()[1]);
             if (!first) { high_temp_msg += ", "; high_temp_print_msg += ", "; }
-            high_temp_msg += joint_names_hw[i];
-            high_temp_print_msg += std::string(joint_names_hw[i]) + "(" + std::to_string(t) + ")";
+            high_temp_msg += kMotorNamesHw[i];
+            high_temp_print_msg += std::string(kMotorNamesHw[i]) + "(" + std::to_string(t) + ")";
             first = false;
           }
         }
@@ -2929,9 +2948,10 @@ class G1Deploy {
       std::array<double, 3> base_ang_vel = float_to_double<3>(ls->imu_state().gyroscope());
       std::array<double, 3> base_accel = float_to_double<3>(ls->imu_state().accelerometer());
 
-      std::array<double, 4> body_torso_quat = float_to_double<4>(imu_torso->quaternion()); //qw, qx, qy, qz 
-      std::array<double, 3> body_torso_ang_vel = float_to_double<3>(imu_torso->gyroscope());
-      std::array<double, 3> body_torso_accel = float_to_double<3>(imu_torso->accelerometer());
+      // Torso IMU (rt/secondary_imu). Robots without one (kRequireTorsoImu == false) log the base IMU instead.
+      std::array<double, 4> body_torso_quat = imu_torso ? float_to_double<4>(imu_torso->quaternion()) : base_quat; //qw, qx, qy, qz
+      std::array<double, 3> body_torso_ang_vel = imu_torso ? float_to_double<3>(imu_torso->gyroscope()) : base_ang_vel;
+      std::array<double, 3> body_torso_accel = imu_torso ? float_to_double<3>(imu_torso->accelerometer()) : base_accel;
 
       // Collect hand states from Dex3 hands
       std::array<double, 7> left_hand_q = {0.0};
@@ -2939,7 +2959,7 @@ class G1Deploy {
       std::array<double, 7> right_hand_q = {0.0};
       std::array<double, 7> right_hand_dq = {0.0};
       
-      auto left_hand_state_ptr = dex3_hands_.getState(true);
+      auto left_hand_state_ptr = kHasDex3Hands ? dex3_hands_.getState(true) : nullptr;
       if (left_hand_state_ptr) {
         for (int i = 0; i < 7; ++i) {
           left_hand_q[i] = left_hand_state_ptr->motor_state()[i].q();
@@ -2947,7 +2967,7 @@ class G1Deploy {
         }
       }
       
-      auto right_hand_state_ptr = dex3_hands_.getState(false);
+      auto right_hand_state_ptr = kHasDex3Hands ? dex3_hands_.getState(false) : nullptr;
       if (right_hand_state_ptr) {
         for (int i = 0; i < 7; ++i) {
           right_hand_q[i] = right_hand_state_ptr->motor_state()[i].q();
@@ -3127,6 +3147,38 @@ class G1Deploy {
     }
 
     /**
+     * @brief Kinematic replay (--kinematic-replay): send the reference motion's joint
+     *        positions as PD targets instead of running the policy.
+     *
+     * Meant for the first hardware checks of a new embodiment (joint order, gains, sign
+     * conventions, slot map) with the robot on a stand.  Observations are still gathered
+     * and logged, so the observation pipeline is exercised as in policy mode.
+     */
+    bool CreateKinematicReplayCommand(const std::shared_ptr<const MotionSequence>& motion, int frame) {
+      if (!motion || motion->timesteps <= 0 || motion->GetNumJoints() < G1_NUM_MOTOR) {
+        std::cerr << "✗ Error: kinematic replay needs a reference motion with " << G1_NUM_MOTOR << " joints" << std::endl;
+        return false;
+      }
+      const int last = static_cast<int>(motion->timesteps) - 1;
+      const double* ref = motion->JointPositions(std::clamp(frame, 0, last));  // IsaacLab order
+      MotorCommand motor_command_tmp;
+      for (int i = 0; i < G1_NUM_MOTOR; i++) {
+        const double q_ref = ref[isaaclab_to_mujoco[i]];
+        motor_command_tmp.q_target.at(i) = static_cast<float>(q_ref);
+        motor_command_tmp.tau_ff.at(i) = 0.0;
+        motor_command_tmp.kp.at(i) = kps[i];
+        motor_command_tmp.kd.at(i) = kds[i];
+        motor_command_tmp.dq_target.at(i) = 0.0;
+        // Equivalent normalised action, so logs and outputs stay consistent with policy mode.
+        last_action[isaaclab_to_mujoco[i]] = (q_ref - default_angles[i]) / g1_action_scale[i];
+      }
+      apply_motor_gain_scales(motor_gain_scales_, motor_command_tmp);
+      hold_r1_head_neutral(motor_command_tmp, std::span(last_action), head_neutral_);
+      motor_command_buffer_.SetData(motor_command_tmp);
+      return true;
+    }
+
+    /**
      * @brief Run the policy neural network and produce a motor command.
      *
      * Converts the double-precision observation buffer to float, copies it
@@ -3151,10 +3203,16 @@ class G1Deploy {
       auto& action_buffer = policy_engine_->GetActionBuffer();
       float* floatarr = action_buffer.data();
       
+      // Training clips the normalised action to +-kPolicyActionClip BEFORE scaling and before it
+      // enters the last_actions history (Isaac Lab action term, clip 20 for the G1 and R1 recipes).
+      // Without the clip one out-of-distribution step feeds back through his_last_actions and
+      // diverges: R1 sim2sim targets grew to 1e14 rad within seconds of a fall (2026-10-19).
+      constexpr float kPolicyActionClip = 20.0f;
       MotorCommand motor_command_tmp;
       for (int i = 0; i < G1_NUM_MOTOR; i++) {
-        const double action_value = static_cast<double>(floatarr[isaaclab_to_mujoco[i]]) * g1_action_scale[i];
-        last_action[i] = static_cast<double>(floatarr[i]);
+        const float a_scaled_src = std::clamp(floatarr[isaaclab_to_mujoco[i]], -kPolicyActionClip, kPolicyActionClip);
+        const double action_value = static_cast<double>(a_scaled_src) * g1_action_scale[i];
+        last_action[i] = static_cast<double>(std::clamp(floatarr[i], -kPolicyActionClip, kPolicyActionClip));
         motor_command_tmp.q_target.at(i) = static_cast<float>(default_angles[i] + action_value);
         motor_command_tmp.tau_ff.at(i) = 0.0;
         motor_command_tmp.kp.at(i) = kps[i];
@@ -3162,6 +3220,7 @@ class G1Deploy {
         motor_command_tmp.dq_target.at(i) = 0.0;
       }
       apply_motor_gain_scales(motor_gain_scales_, motor_command_tmp);
+      hold_r1_head_neutral(motor_command_tmp, std::span(last_action), head_neutral_);
       motor_command_buffer_.SetData(motor_command_tmp);
       return true;
     }
@@ -3310,7 +3369,7 @@ class G1Deploy {
                 (*planner_motion_file_) << planner_motion_->BodyQuaternions(frame)[0][2] << ",";
                 (*planner_motion_file_) << planner_motion_->BodyQuaternions(frame)[0][3] << ",";
 
-                for(int i = 0; i < 29; i++) {
+                for(int i = 0; i < G1_NUM_MOTOR; i++) {
                   (*planner_motion_file_) << planner_motion_->JointPositions(frame)[isaaclab_to_mujoco[i]] << ",";
                 }
 
@@ -3607,9 +3666,9 @@ class G1Deploy {
               planner_motion_->SetEncodeMode(initial_encoder_mode_);
               // Get base quaternion and joint positions from robot state
               std::array<double, 4> base_quat = float_to_double<4>(ls->imu_state().quaternion());
-              std::array<double, 29> joint_positions;
+              std::array<double, G1_NUM_MOTOR> joint_positions;
               for (int i = 0; i < G1_NUM_MOTOR; i++) {
-                joint_positions[i] = ls->motor_state()[i].q();
+                joint_positions[i] = ls->motor_state()[motor_idl_index[i]].q();
               }
               // Initialize planner with robot state
               if(!planner_->Initialize(base_quat, joint_positions)) {
@@ -3867,6 +3926,14 @@ class G1Deploy {
             }
             std::cout << "[Control] DEBUG: operator_state.start=true, transitioning to CONTROL state" << std::endl;
             program_state_ = ProgramState::CONTROL;
+            // Prefill the proprioception history with the current state so the first policy ticks do not
+            // see zero entries (a zero quaternion reads as gravity (0,0,+1) = upside down). This mirrors the
+            // Isaac Lab reset, which repeats the first sample in every history slot; last_action is still 0.
+            {
+              const int history_slots = 10;  // longest *_10frame_step1 history in the observation configs
+              for (int k = 0; k < history_slots; ++k) { GatherRobotStateToLogger(); }
+              std::cout << "[Control] Proprioception history prefilled with " << history_slots << " copies of the current state" << std::endl;
+            }
           }
           break;
 
@@ -3894,24 +3961,14 @@ class G1Deploy {
             report_temperature_ = false;
             const auto ls = used_low_state_data_.data;
             if (ls) {
-              static const char* joint_names[] = {
-                "Left Hip Pitch", "Left Hip Roll", "Left Hip Yaw", "Left Knee",
-                "Left Ankle Pitch", "Left Ankle Roll", "Right Hip Pitch", "Right Hip Roll",
-                "Right Hip Yaw", "Right Knee", "Right Ankle Pitch", "Right Ankle Roll",
-                "Waist Yaw", "Waist Roll", "Waist Pitch",
-                "Left Shoulder Pitch", "Left Shoulder Roll", "Left Shoulder Yaw", "Left Elbow",
-                "Left Wrist Roll", "Left Wrist Pitch", "Left Wrist Yaw",
-                "Right Shoulder Pitch", "Right Shoulder Roll", "Right Shoulder Yaw", "Right Elbow",
-                "Right Wrist Roll", "Right Wrist Pitch", "Right Wrist Yaw",
-              };
 
               // Print full report to console with joint names
               std::cout << "\n[Temperature Report] Motor temperatures (winding / driver):" << std::endl;
               std::array<std::pair<int16_t, int>, G1_NUM_MOTOR> max_temps;
               for (int i = 0; i < G1_NUM_MOTOR; ++i) {
-                auto temp = ls->motor_state()[i].temperature();
+                auto temp = ls->motor_state()[motor_idl_index[i]].temperature();
                 std::cout << "  " << std::setw(2) << i << " " << std::setw(22) << std::left
-                          << joint_names[i] << std::right << ": "
+                          << kMotorNamesHw[i] << std::right << ": "
                           << std::setw(4) << temp[0] << " / " << std::setw(4) << temp[1] << std::endl;
                 max_temps[i] = {std::max(temp[0], temp[1]), i};
               }
@@ -3924,7 +3981,7 @@ class G1Deploy {
               for (int k = 0; k < 3 && k < G1_NUM_MOTOR; ++k) {
                 auto [temp_val, idx] = max_temps[k];
                 if (k > 0) tts += ", ";
-                tts += std::string(joint_names[idx]) + " " + std::to_string(temp_val);
+                tts += std::string(kMotorNamesHw[idx]) + " " + std::to_string(temp_val);
               }
               pending_tts_ = tts;
             }
@@ -3976,7 +4033,7 @@ class G1Deploy {
 
           auto obs_end_time = std::chrono::steady_clock::now();
 
-          if (!CreatePolicyCommand()) {
+          if (kinematic_replay_ ? !CreateKinematicReplayCommand(current_motion_copy, current_frame_copy) : !CreatePolicyCommand()) {
             std::cout << "✗ Error: Failed to create policy command in the middle of the control loop!" << std::endl;
             std::cout << "Stopping control system." << std::endl;
             operator_state.stop = true;
@@ -3988,8 +4045,10 @@ class G1Deploy {
           dex3_hands_.SetMaxCloseRatio(input_interface_->GetMaxCloseRatio());
           
           // set hand poses (use buffered data for consistency)
-          dex3_hands_.setAllJointsCommand(true, left_hand_joint_buffer_);
-          dex3_hands_.setAllJointsCommand(false, right_hand_joint_buffer_);
+          if (kHasDex3Hands) {
+            dex3_hands_.setAllJointsCommand(true, left_hand_joint_buffer_);
+            dex3_hands_.setAllJointsCommand(false, right_hand_joint_buffer_);
+          }
           
           // Update last hand actions for logging (use buffered data)
           for (int i = 0; i < 7; ++i) {
@@ -4049,7 +4108,7 @@ class G1Deploy {
             (*target_motion_file_) << current_motion_copy->BodyQuaternions(current_frame_copy)[0][2] << ",";
             (*target_motion_file_) << current_motion_copy->BodyQuaternions(current_frame_copy)[0][3] << ",";
 
-            for(int i = 0; i < 29; i++) {
+            for(int i = 0; i < G1_NUM_MOTOR; i++) {
               (*target_motion_file_) << current_motion_copy->JointPositions(current_frame_copy)[isaaclab_to_mujoco[i]] << ",";
             }
 
@@ -4184,6 +4243,7 @@ int main(int argc, char const* argv[]) {
     std::cout << "  --logs-dir <path>: optional logs output base directory (default: logs/<timestamp>/)" << std::endl;
     std::cout << "  --enable-csv-logs: enable writing CSV logs (default: OFF)" << std::endl;
     std::cout << "  --enable-motion-recording: enable motion recording for ZMQ/planner (default: OFF)" << std::endl;
+    std::cout << "  --kinematic-replay: send the reference motion joints as PD targets, skip policy inference (embodiment bring-up)" << std::endl;
     std::cout << "  --set-compliance <value>: set initial VR 3-point compliance (0.01=rigid, 0.5=compliant; default: [0.5, 0.5, 0.0])" << std::endl;
     std::cout << "                                 Can specify 1 value (both hands) or 3 values (left_wrist,right_wrist,head)" << std::endl;
     std::cout << "                                 Keyboard controls: g/h = left hand +/- 0.1, b/v = right hand +/- 0.1" << std::endl;
@@ -4229,10 +4289,13 @@ int main(int argc, char const* argv[]) {
   bool zmq_conflate = false;  // default off; enable with --zmq-conflate
   bool zmq_verbose = false;
   bool enableMotionRecording = false;  // default off; enable with --enable-motion-recording
+  bool kinematicReplay = false;        // --kinematic-replay: reference joints as PD targets, no policy inference
   int zmq_out_port = 5557;
   std::string zmq_out_topic = "g1_debug";
   std::array<double, 3> initial_compliance = {0.5, 0.5, 0.0}; // initial compliance is 0.5 for both hands (keyboard controllable)
   double initial_max_close_ratio = 1.0; // default allows full closure, use --max-close-ratio to limit
+  std::array<double, 2> head_neutral{};
+  bool head_neutral_set = false;
   MotorGainScaleConfig motor_gain_scales;
   for (int i = 4; i < argc; i++) {
     if (std::string(argv[i]) == "--disable-crc-check") {
@@ -4388,6 +4451,20 @@ int main(int argc, char const* argv[]) {
       else{
         std::cerr << "old and weak" << std::endl;
       }
+    } else if (std::string(argv[i]) == "--r1-head-neutral") {
+#if defined(DEPLOY_ROBOT_R1)
+      if (head_neutral_set || i + 2 >= argc ||
+          !parse_r1_head_angle(argv[i + 1], 0.6, head_neutral[0]) ||
+          !parse_r1_head_angle(argv[i + 2], 1.8, head_neutral[1])) {
+        std::cerr << "Error: --r1-head-neutral requires one finite pitch/yaw pair within +/-0.6 and +/-1.8 rad." << std::endl;
+        return 1;
+      }
+      head_neutral_set = true;
+      i += 2;
+#else
+      std::cerr << "Error: --r1-head-neutral is only supported by R1." << std::endl;
+      return 1;
+#endif
     } else if (std::string(argv[i]) == "--motor-kp-scale") {
       if (!parse_motor_gain_scale_flag(argc, argv, i, motor_gain_scales.kp)) {
         return 1;
@@ -4418,6 +4495,9 @@ int main(int argc, char const* argv[]) {
       zmq_conflate = true;
     } else if (std::string(argv[i]) == "--zmq-verbose") {
       zmq_verbose = true;
+    } else if (std::string(argv[i]) == "--kinematic-replay") {
+      kinematicReplay = true;
+      std::cout << "[INFO] Kinematic replay enabled (reference joints as PD targets, no policy inference)" << std::endl;
     } else if (std::string(argv[i]) == "--enable-motion-recording") {
       enableMotionRecording = true;
       std::cout << "[INFO] Motion recording enabled" << std::endl;
@@ -4476,6 +4556,12 @@ int main(int argc, char const* argv[]) {
     }
   }
 
+#if defined(DEPLOY_ROBOT_R1)
+  if (networkInterface != "lo" && !head_neutral_set) {
+    std::cerr << "Error: real R1 requires --r1-head-neutral <pitch> <yaw> from an operator-confirmed forward pose. Refusing implicit zero targets before DDS initialization." << std::endl;
+    return 1;
+  }
+#endif
   std::cout << "[DEBUG] Creating G1Deploy object..." << std::endl;
   G1Deploy custom(
     networkInterface,
@@ -4506,7 +4592,9 @@ int main(int argc, char const* argv[]) {
     enableMotionRecording,
     initial_compliance,
     initial_max_close_ratio,
-    motor_gain_scales
+    motor_gain_scales,
+    kinematicReplay,
+    head_neutral
   );
   std::cout << "[DEBUG] G1Deploy object created successfully!" << std::endl;
   

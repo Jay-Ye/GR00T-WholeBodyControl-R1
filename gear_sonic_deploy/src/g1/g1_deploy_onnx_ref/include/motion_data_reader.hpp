@@ -42,6 +42,7 @@
 #include "../include/fk.hpp"
 #include "../include/policy_parameters.hpp"
 #include "../include/math_utils.hpp"
+#include "../include/robot_parameters.hpp"
 
 /**
  * @struct MotionSequence
@@ -102,7 +103,7 @@ struct MotionSequence {
     void SetBodyPartIndexes(const std::vector<int>& indexes) { body_part_indexes = indexes; }
 
     // Pre-allocate capacity to avoid reallocations during extension
-    void ReserveCapacity(int max_frames, int joints = 29, int bodies = 1, 
+    void ReserveCapacity(int max_frames, int joints = G1_NUM_MOTOR, int bodies = 1,
                         int body_quaternions = 1, int smpl_joints = 0, int smpl_poses = 0) {
       num_joints = joints;
       num_bodies = bodies;

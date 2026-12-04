@@ -11,6 +11,8 @@ from gear_sonic.trl.utils.common import custom_instantiate
 if TYPE_CHECKING:
     from isaaclab.envs.manager_based_rl_env import ManagerBasedEnv
 
+from gear_sonic.envs.env_utils.evaluation_reset import reset_with_contact_clearance
+
 # Import joint index functions (single source of truth)
 from gear_sonic.envs.env_utils.joint_utils import get_body_joint_indices, get_hand_joint_indices
 
@@ -353,6 +355,12 @@ class ManagerEnvWrapper:
     def reset_all(self, global_rank=0):  # noqa: ARG002
         return self.reset()
 
+    def consume_reset_observations(self):
+        """Hand off observations from a reset performed between trainer rollouts."""
+        observations = getattr(self, "_pending_reset_observations", None)
+        self._pending_reset_observations = None
+        return observations
+
     def process_raw_obs(self, obs, flatten_dict_obs):
         new_obs = {
             "actor_obs": obs["policy"],
@@ -412,6 +420,7 @@ class ManagerEnvWrapper:
             # Apply camera extrinsics randomization on every reset
             self.apply_random_camera_extrinsics()
 
+        self._pending_reset_observations = new_obs
         return new_obs
 
     def apply_random_camera_extrinsics(self):
@@ -631,6 +640,8 @@ class ManagerEnvWrapper:
         return body_actions
 
     def step(self, actions):
+        # Direct environment users may step after reset without a trainer handoff.
+        self._pending_reset_observations = None
         if self.action_transform_module is not None:
             # Use provided obs_dict or fall back to stored obs from last reset/step
             if "obs_dict" in actions:
@@ -1031,7 +1042,12 @@ class ManagerEnvWrapper:
             f"Forward motions for evaluation from {old_start_idx} to {self.start_idx} - rank: {global_rank} - world size: {world_size}"  # noqa: E501
         )
         self._motion_lib.load_motions_for_evaluation(start_idx=self.start_idx)
-        self.reset_all(global_rank=global_rank)
+        clearance = self.config.get("evaluation_contact_clearance_m")
+        if self.is_evaluating and clearance is not None:
+            return reset_with_contact_clearance(
+                self.env, self.reset_all, clearance_height_m=clearance, global_rank=global_rank
+            )
+        return self.reset_all(global_rank=global_rank)
 
     def focusing_viewer(self):
         if not self.viewer_focused:
@@ -1355,11 +1371,28 @@ class ManagerEnvWrapper:
                     # Update camera to refresh its data after render
                     self.env.scene["eval_camera"].update(dt=0.0)
 
-                    # Grab frame from camera
+                    # Grab frame from camera: env 0 only, or all envs tiled into a grid
                     rgb_frame = self.env.scene["eval_camera"].data.output["rgb"]
-                    frame = rgb_frame[0].cpu().numpy().astype(np.uint8)
+                    if self.config.get("replay_video_tile_envs", False):
+                        frames = rgb_frame.cpu().numpy().astype(np.uint8)  # (N, H, W, 3)
+                        n, h, w, c = frames.shape
+                        cols = int(np.ceil(np.sqrt(n)))
+                        rows = int(np.ceil(n / cols))
+                        pad = np.zeros((rows * cols - n, h, w, c), dtype=np.uint8)
+                        frame = (
+                            np.concatenate([frames, pad])
+                            .reshape(rows, cols, h, w, c)
+                            .transpose(0, 2, 1, 3, 4)
+                            .reshape(rows * h, cols * w, c)
+                        )
+                    else:
+                        frame = rgb_frame[0].cpu().numpy().astype(np.uint8)
                     video_writer.append_data(frame)
                     frame_count += 1
+                    # Optional cap so a looping replay still produces a finite video
+                    max_frames = self.config.get("replay_max_frames", None)
+                    if max_frames is not None and frame_count >= int(max_frames):
+                        break
 
                 # Frame rate limiting (only when not headless or not saving video)
                 if not self.config.get("headless", False) or video_writer is None:

@@ -109,7 +109,7 @@ def main(override_config: omegaconf.OmegaConf):
         else:
             config = override_config
 
-        config.experiment_dir = checkpoint.parent
+        config.experiment_dir = str(checkpoint.parent)
     elif override_config.eval_overrides is not None:
         config = override_config.copy()
         eval_overrides = omegaconf.OmegaConf.to_container(config.eval_overrides, resolve=True)
@@ -558,7 +558,31 @@ def main(override_config: omegaconf.OmegaConf):
         }
         config_yaml_path = os.path.join(os.path.dirname(config.checkpoint), "model_config.yaml")
         with open(config_yaml_path, "w") as f:
-            yaml.dump(export_config, f, default_flow_style=False)
+            yaml.safe_dump(export_config, f, default_flow_style=False)
+        if env.config["robot"]["type"] == "r1":
+            from r1_port.runtime.export import write_runtime_config
+
+            robot = env.env.scene["robot"]
+            action_term = env.env.action_manager.get_term("joint_pos")
+            if env.config.get("action_clip_value") != 20:
+                raise ValueError("R1 runtime export requires the trained action clip of 20")
+            if list(action_term._joint_names) != list(robot.joint_names):
+                raise ValueError("R1 action order differs from robot joint order")
+            # Startup randomization simulates encoder calibration error. Export
+            # nominal defaults, not the sampled calibration of this environment.
+            nominal = getattr(robot.data, "default_joint_pos_nominal", robot.data.default_joint_pos[0])
+            if not torch.equal(action_term._offset[0], robot.data.default_joint_pos[0]):
+                raise ValueError("R1 action offset does not match the joint default positions")
+            write_runtime_config(
+                Path(config_yaml_path).with_name("r1_runtime_config.json"),
+                joint_names=robot.joint_names,
+                default_joint_positions=nominal.detach().cpu().numpy(),
+                action_offsets=nominal.detach().cpu().numpy(),
+                action_scales=action_term._scale[0].detach().cpu().numpy(),
+                control_dt_s=env.env.step_dt,
+                models={mode: Path(exported_policy_path) / exported_onnx_name.replace(".onnx", f"_{mode}.onnx")
+                        for mode in ("g1", "teleop", "smpl")},
+            )
         logger.info(f"Exported config to: {config_yaml_path}")
         exit()  # noqa: PLR1722
 

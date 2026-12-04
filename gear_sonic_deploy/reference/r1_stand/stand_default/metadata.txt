@@ -1,0 +1,9 @@
+Metadata for: stand_default
+==============================
+
+Body part indexes:
+[ 0  4 12 21  5 13 22  6 15 23 25 16 24 26]
+
+Total timesteps: 100
+
+Synthetic: SONIC R1 nominal standing pose (default_joint_positions), pelvis z 0.83, identity heading, zero velocities, 100 frames at 50 Hz. Generated with MuJoCo FK from unitree_mujoco scene_head.xml for sim bring-up (start the policy from the pose it is already in).

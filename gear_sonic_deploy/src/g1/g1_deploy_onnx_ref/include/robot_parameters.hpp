@@ -20,6 +20,12 @@
 #define ROBOT_PARAMETERS_HPP
 
 #include <array>
+#include <string>
+
+#if defined(DEPLOY_ROBOT_R1)
+// Unitree R1 (26 DOF): hardware tables live in a generated header.
+#include "robots/r1_robot_parameters.hpp"
+#else
 
 // ---------------------------------------------------------------------------
 // Unitree SDK DDS topic names
@@ -43,41 +49,6 @@ struct MotorCommand {
     std::array<float, G1_NUM_MOTOR> kp = {};          ///< Position gain (Nm/rad).
     std::array<float, G1_NUM_MOTOR> kd = {};          ///< Velocity gain (Nm·s/rad).
     std::array<float, G1_NUM_MOTOR> tau_ff = {};      ///< Feed-forward torque (Nm).
-};
-
-/**
- * @brief Bundled heading state for thread-safe access via DataBuffer.
- *
- * Captures both the initial IMU base quaternion (set when heading is
- * reinitialised) and a user-adjustable delta heading offset (adjusted via
- * keyboard Q/E or D-pad).
- */
-struct HeadingState {
-    std::array<double, 4> init_base_quat;  ///< Captured IMU base quaternion (w,x,y,z) at init.
-    double delta_heading;                   ///< Cumulative heading offset (radians).
-    
-    HeadingState(const std::array<double, 4>& quat = {1.0, 0.0, 0.0, 0.0}, double delta = 0.0)
-        : init_base_quat(quat), delta_heading(delta) {}
-};
-
-/**
- * @brief High-level operator signals (set by input interfaces, read by control loop).
- */
-struct OperatorState {
-  bool stop = false;   ///< Emergency stop requested.
-  bool start = false;  ///< Control-system start requested.
-  bool play = false;   ///< Motion playback active.
-};
-
-/**
- * @brief Ankle actuation mode.
- *
- * The G1's ankle uses a coupled 2-DOF mechanism that can be controlled
- * in series (pitch/roll) or parallel (A/B motor) modes.
- */
-enum class Mode {
-  PR = 0, ///< Series control for Pitch / Roll joints.
-  AB = 1  ///< Parallel control for A / B motors.
 };
 
 /**
@@ -124,5 +95,69 @@ enum G1JointIndex {
   RightWristPitch = 27, // NOTE INVALID for g1 23dof
   RightWristYaw = 28 // NOTE INVALID for g1 23dof
 };
+
+// ---------------------------------------------------------------------------
+// Robot-profile symbols (shared code uses these for every supported robot)
+// ---------------------------------------------------------------------------
+/// Robot identifier used in logs.
+constexpr const char* ROBOT_NAME = "g1";
+/// Slot of each motor inside LowCmd_::motor_cmd / LowState_::motor_state (identity on the G1).
+const std::array<int, G1_NUM_MOTOR> motor_idl_index = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14,
+                                                       15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
+/// Size of the hg IDL motor arrays.
+constexpr int NUM_IDL_MOTOR_SLOTS = 35;
+/// Dex3 hands are controlled over DDS on the G1.
+constexpr bool kHasDex3Hands = true;
+/// The control loop requires rt/secondary_imu (torso IMU) data.
+constexpr bool kRequireTorsoImu = true;
+/// Motor names in hardware order (console / text-to-speech).
+static const char* const kMotorNamesHw[G1_NUM_MOTOR] = {
+    "Left Hip Pitch",      "Left Hip Roll",       "Left Hip Yaw",       "Left Knee",
+    "Left Ankle Pitch",    "Left Ankle Roll",     "Right Hip Pitch",    "Right Hip Roll",
+    "Right Hip Yaw",       "Right Knee",          "Right Ankle Pitch",  "Right Ankle Roll",
+    "Waist Yaw",           "Waist Roll",          "Waist Pitch",
+    "Left Shoulder Pitch", "Left Shoulder Roll",  "Left Shoulder Yaw",  "Left Elbow",
+    "Left Wrist Roll",     "Left Wrist Pitch",    "Left Wrist Yaw",
+    "Right Shoulder Pitch", "Right Shoulder Roll", "Right Shoulder Yaw", "Right Elbow",
+    "Right Wrist Roll",    "Right Wrist Pitch",   "Right Wrist Yaw",
+};
+
+#endif  // DEPLOY_ROBOT_R1
+
+/**
+ * @brief Bundled heading state for thread-safe access via DataBuffer.
+ *
+ * Captures both the initial IMU base quaternion (set when heading is
+ * reinitialised) and a user-adjustable delta heading offset (adjusted via
+ * keyboard Q/E or D-pad).
+ */
+struct HeadingState {
+    std::array<double, 4> init_base_quat;  ///< Captured IMU base quaternion (w,x,y,z) at init.
+    double delta_heading;                   ///< Cumulative heading offset (radians).
+
+    HeadingState(const std::array<double, 4>& quat = {1.0, 0.0, 0.0, 0.0}, double delta = 0.0)
+        : init_base_quat(quat), delta_heading(delta) {}
+};
+
+/**
+ * @brief High-level operator signals (set by input interfaces, read by control loop).
+ */
+struct OperatorState {
+  bool stop = false;   ///< Emergency stop requested.
+  bool start = false;  ///< Control-system start requested.
+  bool play = false;   ///< Motion playback active.
+};
+
+/**
+ * @brief Ankle actuation mode.
+ *
+ * The G1's ankle uses a coupled 2-DOF mechanism that can be controlled
+ * in series (pitch/roll) or parallel (A/B motor) modes.
+ */
+enum class Mode {
+  PR = 0, ///< Series control for Pitch / Roll joints.
+  AB = 1  ///< Parallel control for A / B motors.
+};
+
 
 #endif // ROBOT_PARAMETERS_HPP

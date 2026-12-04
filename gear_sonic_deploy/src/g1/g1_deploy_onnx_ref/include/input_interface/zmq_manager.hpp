@@ -58,6 +58,7 @@
 #include "zmq_packed_message_subscriber.hpp"
 #include "../localmotion_kplanner.hpp"  // For LocomotionMode enum
 #include "../math_utils.hpp"  // For normalize_vector
+#include "../policy_parameters.hpp"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -887,9 +888,9 @@ class ZMQManager : public InputInterface {
         const auto& ub_pos_buf = bufs[upper_body_position_idx];
         const auto& ub_pos_field = hdr.fields[upper_body_position_idx];
 
-        std::array<double, 17> upper_body_position_data{};
+        std::array<double, NUM_UPPER_BODY_JOINTS> upper_body_position_data{};
         if (ub_pos_field.dtype == "f32") {
-          for (int i = 0; i < 17; ++i) {
+          for (int i = 0; i < NUM_UPPER_BODY_JOINTS; ++i) {
             float val;
             std::memcpy(&val,
                         static_cast<const uint8_t*>(ub_pos_buf.data) + i * sizeof(float),
@@ -898,7 +899,7 @@ class ZMQManager : public InputInterface {
             upper_body_position_data[i] = static_cast<double>(val);
           }
         } else { // f64 or default
-          for (int i = 0; i < 17; ++i) {
+          for (int i = 0; i < NUM_UPPER_BODY_JOINTS; ++i) {
             double val;
             std::memcpy(&val,
                         static_cast<const uint8_t*>(ub_pos_buf.data) + i * sizeof(double),
@@ -918,9 +919,9 @@ class ZMQManager : public InputInterface {
         const auto& ub_vel_buf = bufs[upper_body_velocity_idx];
         const auto& ub_vel_field = hdr.fields[upper_body_velocity_idx];
 
-        std::array<double, 17> upper_body_velocity_data{};
+        std::array<double, NUM_UPPER_BODY_JOINTS> upper_body_velocity_data{};
         if (ub_vel_field.dtype == "f32") {
-          for (int i = 0; i < 17; ++i) {
+          for (int i = 0; i < NUM_UPPER_BODY_JOINTS; ++i) {
             float val;
             std::memcpy(&val,
                         static_cast<const uint8_t*>(ub_vel_buf.data) + i * sizeof(float),
@@ -929,7 +930,7 @@ class ZMQManager : public InputInterface {
             upper_body_velocity_data[i] = static_cast<double>(val);
           }
         } else { // f64 or default
-          for (int i = 0; i < 17; ++i) {
+          for (int i = 0; i < NUM_UPPER_BODY_JOINTS; ++i) {
             double val;
             std::memcpy(&val,
                         static_cast<const uint8_t*>(ub_vel_buf.data) + i * sizeof(double),

@@ -66,6 +66,7 @@ public:
     // Initializes channels for both hands. If networkInterface is empty, skips ChannelFactory init.
     void initialize(const std::string &networkInterface)
     {
+        initialized_ = true;
         if (!networkInterface.empty())
         {
             unitree::robot::ChannelFactory::Instance()->Init(0, networkInterface.c_str());
@@ -115,6 +116,7 @@ public:
     // Perform one publish tick; call this at your own cadence from the main class/thread.
     void writeOnce()
     {
+        if (!initialized_) return;
         constexpr double MAX_DELTA_Q = 0.25;
         // Use runtime adjustable max_close_ratio_ instead of constexpr
 
@@ -270,6 +272,7 @@ public:
                              std::optional<std::array<double, DEX3_MOTOR_MAX>> kd = std::nullopt,
                              std::optional<std::array<double, DEX3_MOTOR_MAX>> tau = std::nullopt)
     {
+        if (!initialized_) return;
         HandCtx &ctx = is_left ? left_ : right_;
         const auto currentPtr = ctx.cmd_buffer.GetDataWithTime().data;
         unitree_hg::msg::dds_::HandCmd_ cmd = currentPtr ? *currentPtr : unitree_hg::msg::dds_::HandCmd_();
@@ -338,6 +341,7 @@ public:
     // Quick helper: CLOSE - move to mid-range pose (per Unitree example) with gains
     void close(bool is_left, double kp = 1.5, double kd = 0.1)
     {
+        if (!initialized_) return;
         const auto &maxLims = is_left ? MAX_LIMITS_LEFT : MAX_LIMITS_RIGHT;
         const auto &minLims = is_left ? MIN_LIMITS_LEFT : MIN_LIMITS_RIGHT;
         HandCtx &ctx = is_left ? left_ : right_;
@@ -359,6 +363,7 @@ public:
     // Quick helper: OPEN - move to open pose using per-joint 0 with gains
     void open(bool is_left, double kp = 1.5, double kd = 0.1)
     {
+        if (!initialized_) return;
         HandCtx &ctx = is_left ? left_ : right_;
         unitree_hg::msg::dds_::HandCmd_ cmd; sizeCommand(cmd);
         for (int i = 0; i < DEX3_MOTOR_MAX; ++i)
@@ -454,6 +459,7 @@ private:
     // Runtime adjustable max close ratio (default 1.0 = fully closed allowed)
     // Bounded to [0.2, 1.0] - higher values allow more closing
     // Use --max-close-ratio arg to set initial limit, X/C keys to adjust at runtime
+    bool initialized_ = false;  ///< false until initialize() created the DDS channels (robots without hands)
     double max_close_ratio_ = 1.0;
 
     // Limits taken from Unitree example for test "close" pose

@@ -33,6 +33,12 @@
 #define POLICY_PARAMETERS_HPP
 
 #include <array>
+#include <vector>
+
+#if defined(DEPLOY_ROBOT_R1)
+// Unitree R1 (26 DOF): policy tables live in a generated header.
+#include "robots/r1_policy_parameters.hpp"
+#else
 
 const double ONE_DEGREE = 0.0174533;  ///< One degree in radians.
 
@@ -238,5 +244,14 @@ const std::array<double, 29> default_angles = {
     0.0, // right_wrist_pitch_joint
     0.0 // right_wrist_yaw_joint
 };
+
+// Joint-group sizes used by the shared code (observation dimensions, buffer sizes).
+constexpr int NUM_LOWER_BODY_JOINTS = 12;
+constexpr int NUM_UPPER_BODY_JOINTS = 17;
+constexpr int NUM_WRIST_JOINTS = 6;
+// IsaacLab body indices of the 14 bodies stored in deploy reference motions (metadata.txt).
+const std::array<int, 14> deploy_body_indexes = {0, 4, 10, 18, 5, 11, 19, 9, 16, 22, 28, 17, 23, 29};
+
+#endif  // DEPLOY_ROBOT_R1
 
 #endif // POLICY_PARAMETERS_HPP

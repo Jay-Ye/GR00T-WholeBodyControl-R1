@@ -1,0 +1,14 @@
+# @package _global_
+defaults:
+  - /exp/manager/universal_token/all_modes/sonic_r1_v1_1
+  - _self_
+
+algo:
+  config:
+    pretrained_model:
+      path: sonic_v1_1/last.pt
+      state_dict_key: policy_state_dict
+      strict: false
+      skip_mismatched: true
+      module_mapping:
+        policy: ""

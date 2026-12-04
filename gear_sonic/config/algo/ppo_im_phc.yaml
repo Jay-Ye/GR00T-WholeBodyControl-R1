@@ -13,6 +13,8 @@ algo:
     gamma: 0.99
     lam: 0.95
     value_loss_coef: 1.0
+    # Avoid missing-key exception cycles retaining minibatch tensors in OmegaConf.get().
+    ppo_loss_coef: 1.0
     entropy_coef: 0.01
     actor_learning_rate: 2e-5  # 5e-4 # 1.e-3
     critic_learning_rate: 1.e-3 # 5e-4 # 1.e-3

@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import enum
 import gc
 import glob
@@ -20,6 +21,7 @@ import torch.multiprocessing as mp
 from gear_sonic.isaac_utils import rotations
 from gear_sonic.trl.utils import common
 from gear_sonic.utils.motion_lib import skeleton
+from gear_sonic.utils.motion_lib.augmentation import augment_hinge_poses
 
 
 class FixHeightMode(enum.Enum):
@@ -218,6 +220,9 @@ def interpolate_contact_center(
 class MotionLibBase:
     def __init__(self, motion_lib_cfg, num_envs, device):
         self.m_cfg = motion_lib_cfg
+        self.motion_loading_threads = int(self.m_cfg.get("motion_loading_threads", 1))
+        if self.motion_loading_threads < 1:
+            raise ValueError("motion_loading_threads must be positive")
         self.motion_fps_scale = self.m_cfg.get("motion_fps_scale", 1.0)
         self._sim_fps = 1 / self.m_cfg.get("step_dt", 1 / 50)
         self.target_fps = self.m_cfg.get("target_fps", 50)
@@ -278,6 +283,13 @@ class MotionLibBase:
                 self.smpl_data = [None] * len(self._motion_data_keys)
 
         self.smpl_y_up = motion_lib_cfg.get("smpl_y_up", False)
+        if motion_lib_cfg.get("require_smpl_pairs", False):
+            missing_smpl = set(self._motion_data_keys) - self.smpl_data_keys
+            if missing_smpl:
+                raise ValueError(
+                    f"Real SMPL pairs required: {len(missing_smpl)} motions are missing; "
+                    f"examples: {sorted(missing_smpl)[:5]}"
+                )
 
         # SOMA skeleton data loading (parallel to SMPL)
         self.soma_data = None
@@ -358,7 +370,7 @@ class MotionLibBase:
         self.randomize_wrist_poses = self.m_cfg.get("randomize_wrist_poses", False)
         self.randomize_wrist_prob = self.m_cfg.get("randomize_wrist_prob", 0.3)
         self.randomize_wrist_std = self.m_cfg.get("randomize_wrist_std", 0.1)
-        # MuJoCo DOF indices for wrist joints (L/R roll/pitch/yaw)
+        # Default for legacy callers; MotionLibRobot derives these from its MJCF.
         self.wrist_mujoco_dof_indices = [19, 20, 21, 26, 27, 28]
 
     def load_data(self, motion_file):
@@ -1130,14 +1142,24 @@ class MotionLibBase:
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Could not increase file descriptor limit: {e}")
 
-        manager = mp.Manager()
-        queue = manager.Queue()
         num_jobs = min(min(mp.cpu_count(), 32), len(motion_data_list))  # noqa: PLW3301
 
-        if num_jobs <= 8 or not self.multi_thread or len(motion_data_list) <= 128:
+        if (
+            num_jobs <= 8
+            or not self.multi_thread
+            or self.motion_loading_threads > 1
+            or len(motion_data_list) <= 128
+        ):
             num_jobs = 1
 
-        logger.info(f"Loading motions with {num_jobs} jobs...")
+        # Serial loading must not fork the GPU-owning simulation process.
+        manager = mp.Manager() if num_jobs > 1 else None
+        queue = manager.Queue() if manager is not None else None
+
+        logger.info(
+            f"Loading motions with {num_jobs} jobs and "
+            f"{self.motion_loading_threads} threads per job..."
+        )
         self.res_non_nav_dataset = {}
         res_acc = {}  # using dictionary ensures order of the results.
         workers = []
@@ -1324,6 +1346,9 @@ class MotionLibBase:
                 worker.join()
                 worker.close()
             workers = []
+
+        if manager is not None:
+            manager.shutdown()
 
         for f in progress.track(range(len(res_acc)), description="Processing motions..."):
             motion_file_data, curr_motion = res_acc[f]
@@ -1742,6 +1767,29 @@ class MotionLibBase:
         queue,
         pid,
     ):
+        # CPU tensor kernels can run concurrently without forking the CUDA-owning
+        # parent. Keep each chunk's indices and optional paired data aligned.
+        if self.motion_loading_threads > 1 and pid == 0 and queue is None and len(ids) > 1:
+            chunks = self.motion_loading_threads * 4
+            chunk_size = (len(ids) + chunks - 1) // chunks
+
+            def load_chunk(start):
+                chunk = slice(start, start + chunk_size)
+                paired = [
+                    None if values is None else values[chunk]
+                    for values in (motion_data_list, smpl_data_list, object_data_list, soma_data_list)
+                ]
+                return self.load_motion_with_skeleton(
+                    ids[chunk], *paired, fix_height, target_heading, max_len,
+                    is_evaluation, None, 1,
+                )
+
+            results = {}
+            with ThreadPoolExecutor(max_workers=self.motion_loading_threads) as executor:
+                for result in executor.map(load_chunk, range(0, len(ids), chunk_size)):
+                    results.update(result)
+            return results
+
         # loading motion with the specified skeleton. Perfoming forward kinematics to get the joint positions
         res = {}
 
@@ -1866,9 +1914,15 @@ class MotionLibBase:
                 and self.randomize_wrist_poses
                 and random.random() < self.randomize_wrist_prob
             ):
-                wrist_pose_aa_indices = [d + 1 for d in self.wrist_mujoco_dof_indices]
-                noise = torch.randn(B, len(wrist_pose_aa_indices), N) * self.randomize_wrist_std
-                pose_aa[:, wrist_pose_aa_indices] = pose_aa[:, wrist_pose_aa_indices] + noise
+                # Each wrist is a hinge. Arbitrary xyz noise introduces rotations
+                # that the robot cannot execute and makes FK disagree with DOFs.
+                augment_hinge_poses(
+                    pose_aa,
+                    self.wrist_mujoco_dof_indices,
+                    self.mesh_parsers.dof_axis,
+                    self.mesh_parsers.joints_range,
+                    self.randomize_wrist_std,
+                )
 
             if self.mesh_parsers is not None:
                 trans, trans_fix = self.fix_trans_height(pose_aa, trans, fix_height_mode=fix_height)

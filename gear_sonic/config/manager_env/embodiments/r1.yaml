@@ -1,0 +1,65 @@
+# @package _global_
+# Embodiment-only overrides shared by the original and v1.1 R1 recipes.
+project_name: TRL_R1_Track
+
+manager_env:
+  rewards:
+    anti_shake_ang_vel:
+      params:
+        body_names: [left_wrist_roll_link, right_wrist_roll_link, head_yaw_link]
+    undesired_contacts:
+      params:
+        sensor_cfg:
+          body_names: ['^(?!left_ankle_roll_link$)(?!right_ankle_roll_link$)(?!left_wrist_roll_link$)(?!right_wrist_roll_link$)(?!left_elbow_link$)(?!right_elbow_link$).+$']
+  terminations:
+    ee_body_pos:
+      params:
+        body_names: [left_ankle_roll_link, right_ankle_roll_link, left_wrist_roll_link, right_wrist_roll_link]
+  events:
+    randomize_rigid_body_mass:
+      params:
+        asset_cfg:
+          body_names: .*wrist_roll.*|waist_yaw_link
+    base_com:
+      params:
+        asset_cfg:
+          body_names: waist_yaw_link
+  observations:
+    tokenizer:
+      joint_pos_multi_future_wrist_for_smpl:
+        params:
+          # MotionLib returns these DOFs in IsaacLab order (not MJCF order).
+          joints_idx: [24, 25]
+  config:
+    robot:
+      type: r1
+  commands:
+    motion:
+      anchor_body: pelvis
+      reward_point_body: [waist_yaw_link, left_wrist_roll_link, right_wrist_roll_link]
+      reward_point_body_offset: [[0.0, 0.0, 0.45], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+      vr_3point_body: [left_wrist_roll_link, right_wrist_roll_link, waist_yaw_link]
+      vr_3point_body_offset: [[0.12, 0.0, 0.0], [0.12, 0.0, 0.0], [0.0, 0.0, 0.37]]
+      body_names:
+        - pelvis
+        - left_hip_roll_link
+        - left_knee_link
+        - left_ankle_roll_link
+        - right_hip_roll_link
+        - right_knee_link
+        - right_ankle_roll_link
+        - waist_yaw_link
+        - left_shoulder_roll_link
+        - left_elbow_link
+        - left_wrist_roll_link
+        - right_shoulder_roll_link
+        - right_elbow_link
+        - right_wrist_roll_link
+      motion_lib_cfg:
+        motion_file: null
+        smpl_motion_file: dummy
+        smpl_y_up: true
+        asset:
+          assetFileName: r1.xml
+        # Bones-SEED uses human motion names, not G1 planner-generated prefixes.
+        upper_body_augment_prefixes: []

@@ -219,3 +219,10 @@ models/
 # Downloaded from HuggingFace (hf download)
 sample_data/
 sonic_release/
+
+# Local R1 downloads and quick-start environment
+/gear_sonic_deploy/policy/r1/exports/
+/gear_sonic_deploy/policy/r1/validation/
+/gear_sonic_deploy/policy/r1/.cache/
+/.venv-r1/
+/.env

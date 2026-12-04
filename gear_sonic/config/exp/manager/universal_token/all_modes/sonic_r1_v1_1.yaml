@@ -1,0 +1,21 @@
+# @package _global_
+# Inherit upstream v1.1 semantics and network architecture directly.
+defaults:
+  - /exp/manager/universal_token/all_modes/sonic_v1_1
+  - /manager_env/embodiments/r1
+  - _self_
+
+manager_env:
+  rewards:
+    tracking_vr_2wrists_local_ori:
+      params:
+        body_names: [left_wrist_roll_link, right_wrist_roll_link]
+  commands:
+    motion:
+      motion_lib_cfg:
+        # Production must supply real paired human motion data.
+        smpl_motion_file: null
+        require_smpl_pairs: true
+        # Bound CPU concurrency without forking the GPU-owning simulator.
+        multi_thread: false
+        motion_loading_threads: 4

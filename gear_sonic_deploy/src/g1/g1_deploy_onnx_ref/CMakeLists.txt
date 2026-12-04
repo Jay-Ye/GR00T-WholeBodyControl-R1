@@ -232,6 +232,41 @@ else()
   message(STATUS "ROS2 not found - building without ROS2InputHandler support")
 endif()
 
+# ---------------------------------------------------------------------------
+# Unitree R1 variant: the same sources compiled with DEPLOY_ROBOT_R1 (26 motors,
+# R1 joint tables, hg IDL slot map; see include/robots/r1_*_parameters.hpp).
+# Produces target/release/r1_deploy_onnx_ref next to the G1 binary.
+# ---------------------------------------------------------------------------
+option(BUILD_R1_DEPLOY "Also build the Unitree R1 variant of the deploy binary" ON)
+if(BUILD_R1_DEPLOY)
+  set(R1_EXECUTABLE_NAME r1_deploy_onnx_ref)
+  add_library(g1_deploy_shared_r1 STATIC ${PROJECT_SRCS})
+  target_include_directories(g1_deploy_shared_r1 PUBLIC ${EXE_INCLUDES})
+  target_compile_definitions(g1_deploy_shared_r1 PUBLIC DEPLOY_ROBOT_R1=1)
+  set(R1_EXE_LIBS ${EXE_LIBS})
+  list(REMOVE_ITEM R1_EXE_LIBS g1_deploy_shared)
+  add_executable(${R1_EXECUTABLE_NAME} ${CMAKE_CURRENT_SOURCE_DIR}/src/g1_deploy_onnx_ref.cpp)
+  target_include_directories(${R1_EXECUTABLE_NAME} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/ ${PROJECT_SOURCE_DIR}/src)
+  target_link_directories(${R1_EXECUTABLE_NAME} PRIVATE ${CUDA_LINK_DIRS})
+  target_link_libraries(${R1_EXECUTABLE_NAME} PRIVATE ${PROJECT_NAME} g1_deploy_shared_r1 ${R1_EXE_LIBS})
+  target_compile_definitions(${R1_EXECUTABLE_NAME} PRIVATE DEPLOY_ROBOT_R1=1)
+  set_target_properties(
+    ${R1_EXECUTABLE_NAME}
+    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_SOURCE_DIR}/target/release/"
+               OUTPUT_NAME ${R1_EXECUTABLE_NAME}
+               CXX_STANDARD 20
+               CXX_STANDARD_REQUIRED ON
+               CXX_EXTENSIONS OFF)
+  if(rclcpp_FOUND AND std_msgs_FOUND)
+    target_include_directories(${R1_EXECUTABLE_NAME} PRIVATE ${ROS2_INCLUDE_DIRS} ${MSGPACK_INCLUDE_DIRS})
+    target_link_libraries(${R1_EXECUTABLE_NAME} PRIVATE ${ROS2_LIBS} pthread)
+    target_compile_definitions(${R1_EXECUTABLE_NAME} PRIVATE HAS_ROS2=1)
+  else()
+    target_compile_definitions(${R1_EXECUTABLE_NAME} PRIVATE HAS_ROS2=0)
+  endif()
+  message(STATUS "✅ R1 deploy variant enabled: ${R1_EXECUTABLE_NAME}")
+endif()
+
 # test executable:
 include(FetchContent)
 

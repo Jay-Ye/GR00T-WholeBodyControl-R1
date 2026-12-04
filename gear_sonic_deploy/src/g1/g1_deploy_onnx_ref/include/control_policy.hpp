@@ -9,7 +9,7 @@
  * ## I/O Contract
  *
  *   - **Input**: single tensor `obs_dict` (float32, dimension = policy obs size).
- *   - **Output**: single tensor `action` (float32, dimension = G1_NUM_MOTOR = 29).
+ *   - **Output**: single tensor `action` (float32, dimension = G1_NUM_MOTOR, 29 on the G1).
  *
  * ## Typical Usage
  *

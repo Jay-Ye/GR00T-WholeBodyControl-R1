@@ -1,6 +1,7 @@
 from datetime import datetime
 import gc
 import json
+import math
 import os
 import time
 
@@ -9,6 +10,21 @@ import torch
 from tqdm import tqdm
 from transformers import TrainerCallback
 import wandb
+
+
+def _json_value(value):
+    """Represent unavailable metrics as JSON null, preserving legitimate zeros."""
+    if isinstance(value, np.ndarray):
+        return _json_value(value.tolist())
+    if isinstance(value, np.generic):
+        return _json_value(value.item())
+    if isinstance(value, dict):
+        return {key: _json_value(child) for key, child in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_value(child) for child in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def create_html_table(metrics_dict):
@@ -133,26 +149,14 @@ class ImEvalCallback(TrainerCallback):
             metrics_eval = self.evaluate_policy()
 
     def save_metrics_eval(self, metrics_eval):
-        metrics_json = {}
-        for k, v in metrics_eval.items():
-            if k in ["eval/all_metrics_dict", "eval/failed_metrics_dict"]:
-                metrics_json[k] = {}
-                for kk, vv in v.items():
-                    if isinstance(vv, np.ndarray):
-                        metrics_json[k][kk] = vv.tolist()
-                    else:
-                        metrics_json[k][kk] = vv
-            elif isinstance(v, np.ndarray):
-                metrics_json[k] = v.tolist()
-            else:
-                metrics_json[k] = v
+        metrics_json = _json_value(metrics_eval)
 
         os.makedirs(self.output_dir, exist_ok=True)
         with open(os.path.join(self.output_dir, "metrics_eval.json"), "w") as f:
             print(f"Saving metrics_eval to {os.path.join(self.output_dir, 'metrics_eval.json')}")
             if self.log_keys is not None:
                 metrics_json["log_keys"] = self.log_keys
-            json.dump(metrics_json, f, indent=4)
+            json.dump(metrics_json, f, indent=4, allow_nan=False)
 
     @torch.no_grad()
     def evaluate_policy(self):
@@ -554,12 +558,8 @@ class ImEvalCallback(TrainerCallback):
                     "right_knee_link",
                     "right_ankle_roll_link",
                 ]
-                # NOTE use torso_link instead of head for vr_3points_subset_names
-                vr_3points_subset_names = [
-                    "torso_link",
-                    "left_wrist_yaw_link",
-                    "right_wrist_yaw_link",
-                ]
+                # Evaluate the configured torso/wrist links for this embodiment.
+                vr_3points_subset_names = list(self.env.motion_command.cfg.vr_3point_body)
                 other_upper_bodies_subset_names = [
                     "pelvis",
                     "left_shoulder_roll_link",
@@ -846,7 +846,14 @@ class ImEvalCallback(TrainerCallback):
                 self.pbar.refresh()
                 return actor_state
 
-            self.env.forward_motion_samples(self.args.global_rank, self.args.world_size)
+            actor_state["obs"] = self.env.forward_motion_samples(
+                self.args.global_rank, self.args.world_size
+            )
+            # Every environment now starts a new clip; the next policy call must
+            # use its reset observation and reset any per-environment policy state.
+            actor_state["dones"] = torch.ones(
+                self.env.num_envs, dtype=torch.bool, device=self.env.device
+            )
             self.terminate_state = torch.zeros(self.env.num_envs, device=self.device)
             self.progress_state = torch.zeros(self.env.num_envs, device=self.env.device)
 

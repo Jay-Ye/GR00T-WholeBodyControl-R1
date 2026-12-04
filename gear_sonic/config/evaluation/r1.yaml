@@ -1,0 +1,18 @@
+# @package _global_
+# Preserve the official evaluation thresholds with R1's end-effector names.
+defaults:
+  - /manager_env/terminations: tracking/eval
+  - _self_
+
+manager_env:
+  config:
+    # Full-batch reset only; requires the R1 flat-ground evaluation scene.
+    evaluation_contact_clearance_m: 10.0
+  terminations:
+    ee_body_pos:
+      params:
+        body_names:
+          - left_ankle_roll_link
+          - right_ankle_roll_link
+          - left_wrist_roll_link
+          - right_wrist_roll_link

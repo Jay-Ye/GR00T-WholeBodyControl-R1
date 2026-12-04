@@ -900,6 +900,14 @@ class TRLPPOTrainer(PPOTrainer):  # noqa: F405
         """
         self._train_rollout_mode()
         device = self.accelerator.device
+        consume_reset = getattr(self.env, "consume_reset_observations", None)
+        reset_obs = consume_reset() if consume_reset is not None else None
+        if reset_obs is not None:
+            # Motion-resampling callbacks reset the environment after a rollout.
+            # The old observation and unfinished episode totals no longer apply.
+            obs_dict = {key: value.to(device) for key, value in reset_obs.items()}
+            self.cur_reward_sum.zero_()
+            self.cur_episode_length.zero_()
         policy_model = model.policy
         value_model = model.value_model
         policy_model.init_rollout()

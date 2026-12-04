@@ -7,7 +7,8 @@ set -e
 # This script handles the complete setup and deployment process for g1_deploy
 # Following the steps from the README.md
 #
-# Usage: ./deploy.sh [sim|real|<interface_name>|<ip_address>]
+# Usage: ./deploy.sh [--robot g1|r1] [sim|real|<interface_name>|<ip_address>]
+#   --robot r1 runs r1_deploy_onnx_ref with the R1 defaults (no planner, R1 obs config)
 #   sim   - Use loopback interface for simulation (MuJoCo)
 #   real  - Auto-detect robot network interface (192.168.123.x)
 #   <interface_name> - Use specific interface (e.g., enP8p1s0, eth0)
@@ -204,15 +205,19 @@ show_usage() {
     echo ""
     echo "Options:"
     echo "  -h, --help              Show this help message"
+    echo "  --robot g1|r1           Robot profile / binary to run (default: g1)"
     echo "  --cp, --checkpoint PATH Set the checkpoint path (default: policy/checkpoints/example/model_step_000000)"
     echo "  --obs-config PATH       Set the observation config file (default: policy/configs/example.yaml)"
     echo "  --planner PATH          Set the planner model path (default: planner/example.onnx)"
-    echo "  --motion-data PATH      Set the motion data path (default: reference/example_motion/)"
-    echo "  --input-type TYPE       Set the input type (default: zmq_manager)"
+    echo "  --motion-data PATH      Set the motion data path (R1 default: reference/r1_stand/)"
+    echo "  --input-type TYPE       Set the input type (default: manager on G1, keyboard on R1)"
     echo "  --output-type TYPE      Set the output type (default: ros2)"
     echo "  --zmq-host HOST         Set the ZMQ host (default: localhost)"
     echo "  --motor-kp-scale SPEC   Scale Kp for hardware motor indices/ranges"
     echo "  --motor-kd-scale SPEC   Scale Kd for hardware motor indices/ranges"
+    echo "  --no-planner            Do not load a kinematic planner (default for --robot r1)"
+    echo "  --r1-head-neutral P Y   Measured forward head pitch and yaw in radians (required on real R1)"
+    echo "  --kinematic-replay      Reference joints as PD targets, no policy inference (bring-up)"
     echo ""
     echo "Interface modes:"
     echo "  sim              Use loopback interface for simulation (MuJoCo)"
@@ -246,15 +251,23 @@ OUTPUT_TYPE_DEFAULT="all"
 ZMQ_HOST_DEFAULT="localhost"
 
 # Initialize with defaults (will be set after parsing)
+ROBOT="g1"
 CHECKPOINT="$CHECKPOINT_DEFAULT"
 OBS_CONFIG="$OBS_CONFIG_DEFAULT"
 PLANNER="$PLANNER_DEFAULT"
+INPUT_TYPE_SET=0
+CHECKPOINT_SET=0
+MOTION_DATA_SET=0
+OBS_CONFIG_SET=0
+PLANNER_SET=0
+NO_PLANNER=0
 MOTION_DATA="$MOTION_DATA_DEFAULT"
 INPUT_TYPE="$INPUT_TYPE_DEFAULT"
 OUTPUT_TYPE="$OUTPUT_TYPE_DEFAULT"
 ZMQ_HOST="$ZMQ_HOST_DEFAULT"
 MOTOR_KP_SCALES=()
 MOTOR_KD_SCALES=()
+EXTRA_USER_ARGS=()
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -268,8 +281,30 @@ while [[ $# -gt 0 ]]; do
                 echo -e "${RED}Error: --cp/--checkpoint requires a path argument${NC}" >&2
                 exit 1
             fi
+            CHECKPOINT_SET=1
             CHECKPOINT="$2"
             shift 2
+            ;;
+        --robot)
+            if [[ -z "$2" ]]; then
+                echo -e "${RED}Error: --robot requires g1 or r1${NC}" >&2
+                exit 1
+            fi
+            ROBOT="$2"
+            shift 2
+            ;;
+        --no-planner)
+            NO_PLANNER=1
+            shift
+            ;;
+        --r1-head-neutral)
+            [[ $# -ge 3 ]] || exit 1
+            EXTRA_USER_ARGS+=("$1" "$2" "$3")
+            shift 3
+            ;;
+        --kinematic-replay)
+            EXTRA_USER_ARGS+=("--kinematic-replay")
+            shift
             ;;
         --obs-config)
             if [[ -z "$2" ]]; then
@@ -277,6 +312,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             OBS_CONFIG="$2"
+            OBS_CONFIG_SET=1
             shift 2
             ;;
         --planner)
@@ -285,6 +321,7 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             PLANNER="$2"
+            PLANNER_SET=1
             shift 2
             ;;
         --motion-data)
@@ -292,6 +329,7 @@ while [[ $# -gt 0 ]]; do
                 echo -e "${RED}Error: --motion-data requires a path argument${NC}" >&2
                 exit 1
             fi
+            MOTION_DATA_SET=1
             MOTION_DATA="$2"
             shift 2
             ;;
@@ -300,6 +338,7 @@ while [[ $# -gt 0 ]]; do
                 echo -e "${RED}Error: --input-type requires a type argument${NC}" >&2
                 exit 1
             fi
+            INPUT_TYPE_SET=1
             INPUT_TYPE="$2"
             shift 2
             ;;
@@ -348,12 +387,39 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ============================================================================
+# Robot profile
+# ============================================================================
+
+case "$ROBOT" in
+    g1)
+        DEPLOY_BIN="g1_deploy_onnx_ref"
+        ;;
+    r1)
+        DEPLOY_BIN="r1_deploy_onnx_ref"
+        [[ "$INPUT_TYPE_SET" == 1 ]] || INPUT_TYPE="keyboard"
+        # R1 defaults: the observation config of the sonic_r1 recipe and no kinematic planner
+        # (the released planner is G1-specific).  Explicit --obs-config / --planner still win.
+        [[ "$OBS_CONFIG_SET" == 1 ]] || OBS_CONFIG="policy/r1/observation_config_sonic_r1_v1_1.yaml"
+        [[ "$MOTION_DATA_SET" == 1 ]] || MOTION_DATA="reference/r1_stand/"
+        [[ "$CHECKPOINT_SET" == 1 ]] || CHECKPOINT="policy/r1/exports/100000/model/exported/model_step_100000"
+        [[ "$PLANNER_SET" == 1 ]] || NO_PLANNER=1
+        ;;
+    *)
+        echo -e "${RED}Error: --robot must be g1 or r1 (got '$ROBOT')${NC}" >&2
+        exit 1
+        ;;
+esac
+if [[ "$NO_PLANNER" == 1 ]]; then
+    PLANNER=""
+fi
+
+# ============================================================================
 # Display Header
 # ============================================================================
 
 echo -e "${CYAN}"
 echo "╔══════════════════════════════════════════════════════════════════════╗"
-echo "║                         G1 DEPLOY LAUNCHER                           ║"
+echo "║                      SONIC DEPLOY LAUNCHER ($ROBOT)                    ║"
 echo "╚══════════════════════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
@@ -412,6 +478,10 @@ done
 for scale in "${MOTOR_KD_SCALES[@]}"; do
     EXTRA_ARGS+=("--motor-kd-scale" "$scale")
 done
+if [[ -n "$PLANNER" ]]; then
+    EXTRA_ARGS+=("--planner-file" "$PLANNER")
+fi
+EXTRA_ARGS+=("${EXTRA_USER_ARGS[@]}")
 
 # ============================================================================
 # Step 1: Check Prerequisites
@@ -452,7 +522,11 @@ MISSING_FILES=0
 check_file "$CHECKPOINT_DECODER" || MISSING_FILES=$((MISSING_FILES + 1))
 check_file "$CHECKPOINT_ENCODER" || MISSING_FILES=$((MISSING_FILES + 1))
 check_file "$OBS_CONFIG" || MISSING_FILES=$((MISSING_FILES + 1))
-check_file "$PLANNER" || MISSING_FILES=$((MISSING_FILES + 1))
+if [[ -n "$PLANNER" ]]; then
+    check_file "$PLANNER" || MISSING_FILES=$((MISSING_FILES + 1))
+else
+    echo -e "${YELLOW}ℹ️  No planner (planner mode unavailable)${NC}"
+fi
 
 if [ -d "$MOTION_DATA" ]; then
     echo -e "${GREEN}✅ Found: $MOTION_DATA${NC}"
@@ -463,7 +537,8 @@ fi
 
 if [ $MISSING_FILES -gt 0 ]; then
     echo -e "${YELLOW}⚠️  Some files are missing. Make sure you have pulled the model files.${NC}"
-    echo "   You may need to run: git lfs pull"
+    echo "   Check the model download and Git LFS assets."
+    if [[ "$ROBOT" == r1 ]]; then exit 1; fi
 fi
 
 echo ""
@@ -531,13 +606,14 @@ echo -e "${CYAN}═════════════════════�
 echo -e "${CYAN}                         DEPLOYMENT CONFIGURATION                       ${NC}"
 echo -e "${CYAN}═══════════════════════════════════════════════════════════════════════${NC}"
 echo ""
+echo -e "  Robot:              ${GREEN}$ROBOT ($DEPLOY_BIN)${NC}"
 echo -e "  Environment:        ${GREEN}$ENV_TYPE${NC}"
 echo -e "  Network Interface:  ${GREEN}$TARGET${NC}"
 echo -e "  Decoder Model:      ${GREEN}$CHECKPOINT_DECODER${NC}"
 echo -e "  Encoder Model:      ${GREEN}$CHECKPOINT_ENCODER${NC}"
 echo -e "  Motion Data:        ${GREEN}$MOTION_DATA${NC}"
 echo -e "  Obs Config:         ${GREEN}$OBS_CONFIG${NC}"
-echo -e "  Planner:            ${GREEN}$PLANNER${NC}"
+echo -e "  Planner:            ${GREEN}${PLANNER:-(none)}${NC}"
 echo -e "  Input Type:         ${GREEN}$INPUT_TYPE${NC}"
 echo -e "  Output Type:        ${GREEN}$OUTPUT_TYPE${NC}"
 echo -e "  ZMQ Host:           ${GREEN}$ZMQ_HOST${NC}"
@@ -550,10 +626,9 @@ echo -e "${CYAN}═════════════════════�
 echo ""
 echo -e "${YELLOW}The following command will be executed:${NC}"
 echo ""
-echo -e "${BLUE}just run g1_deploy_onnx_ref $TARGET $CHECKPOINT_DECODER $MOTION_DATA \\${NC}"
+echo -e "${BLUE}just run $DEPLOY_BIN $TARGET $CHECKPOINT_DECODER $MOTION_DATA \\${NC}"
 echo -e "${BLUE}    --obs-config $OBS_CONFIG \\${NC}"
 echo -e "${BLUE}    --encoder-file $CHECKPOINT_ENCODER \\${NC}"
-echo -e "${BLUE}    --planner-file $PLANNER \\${NC}"
 echo -e "${BLUE}    --input-type $INPUT_TYPE \\${NC}"
 echo -e "${BLUE}    --output-type $OUTPUT_TYPE \\${NC}"
 echo -e "${BLUE}    --zmq-host $ZMQ_HOST${NC}"
@@ -578,10 +653,9 @@ if [[ "$confirm" =~ ^[Yy]$ ]] || [[ -z "$confirm" ]]; then
     echo -e "${GREEN}🚀 Starting deployment...${NC}"
     echo ""
     
-    just run g1_deploy_onnx_ref "$TARGET" "$CHECKPOINT_DECODER" "$MOTION_DATA" \
+    just run "$DEPLOY_BIN" "$TARGET" "$CHECKPOINT_DECODER" "$MOTION_DATA" \
         --obs-config "$OBS_CONFIG" \
         --encoder-file "$CHECKPOINT_ENCODER" \
-        --planner-file "$PLANNER" \
         --input-type "$INPUT_TYPE" \
         --output-type "$OUTPUT_TYPE" \
         --zmq-host "$ZMQ_HOST" \

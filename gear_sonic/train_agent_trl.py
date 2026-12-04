@@ -424,6 +424,9 @@ def main(config: OmegaConf):
         pretrained_cfg = config.algo.config.pretrained_model
         sd_key = pretrained_cfg.get("state_dict_key", "state_dict")
         strict = pretrained_cfg.get("strict", True)
+        # skip_mismatched: drop tensors whose shape differs from this model's (e.g. the
+        # input/output layers when warm-starting another robot from the G1 checkpoint).
+        skip_mismatched = pretrained_cfg.get("skip_mismatched", False)
         state_dict = torch.load(pretrained_cfg.path, map_location=device, weights_only=False)[
             sd_key
         ]
@@ -433,6 +436,19 @@ def main(config: OmegaConf):
         ) in pretrained_cfg.module_mapping.items():
             module = eval(module_name)
             filtered_state_dict = get_filtered_state_dict(state_dict, state_dict_key)
+            if skip_mismatched:
+                own = module.state_dict()
+                mismatched = [
+                    k
+                    for k, v in filtered_state_dict.items()
+                    if k in own and own[k].shape != v.shape
+                ]
+                for k in mismatched:
+                    filtered_state_dict.pop(k)
+                logger.info(
+                    f"Pretrained loading '{module_name}': loading {len(filtered_state_dict)} tensors, "
+                    f"skipped {len(mismatched)} with mismatched shapes: {mismatched}"
+                )
             missing, unexpected = module.load_state_dict(filtered_state_dict, strict=strict)
             if missing:
                 logger.info(f"Pretrained loading '{module_name}': missing keys: {missing}")
